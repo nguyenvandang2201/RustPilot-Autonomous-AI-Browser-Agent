@@ -1,0 +1,2 @@
+# LF everywhere: prompts, fixtures and snapshots are compiled in or compared byte for byte.
+* text=auto eol=lf
