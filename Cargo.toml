@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bins/*", "spikes/*"]
+default-members = ["crates/*", "bins/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.94.1"
+publish = false
+repository = "https://github.com/nguyenvandang2201/RustPilot-Autonomous-AI-Browser-Agent"
+
+[workspace.dependencies]
+# Shared dependency versions. Cargo warns about unused entries, so add an entry
+# (internal crates included, e.g. `rp-core = { path = "crates/rp-core" }`)
+# in the same change that first uses it. Exact versions live in Cargo.lock.
+anthropic = "0.3"
+anyhow = "1"
+base64 = "0.23"
+chromey = "3"
+clap = { version = "4.6", features = ["derive", "env"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "time", "sync"] }
+url = "2.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"
+print_stderr = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

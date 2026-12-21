@@ -1,0 +1,13 @@
+[package]
+name = "rp-memory"
+description = "Agent memory: working memory, per-domain site hints and semantic recall."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

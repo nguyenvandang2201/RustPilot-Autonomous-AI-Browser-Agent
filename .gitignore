@@ -1,0 +1,20 @@
+# Build output
+/target/
+
+# Local secrets and environment
+.env
+.env.*
+*.pem
+*.key
+
+# Agent run traces and artifacts (may contain page content and screenshots)
+/runs/
+/artifacts/
+/spikes/cdp/out/
+
+# Editors / OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db

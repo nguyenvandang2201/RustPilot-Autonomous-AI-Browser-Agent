@@ -1,0 +1,13 @@
+[package]
+name = "rp-testkit"
+description = "Test utilities: fixture web server, scripted LLM and task-suite loader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
