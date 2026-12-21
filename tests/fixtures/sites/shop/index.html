@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Thời Trang Xanh – Cửa hàng</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  header { display: flex; justify-content: space-between; padding: 12px 24px; background: #0a7; color: #fff; }
+  header a { color: #fff; }
+  .toolbar { padding: 12px 24px; display: flex; gap: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; padding: 0 24px 24px; }
+  .card { border: 1px solid #ddd; padding: 12px; border-radius: 6px; }
+  .price { color: #c00; font-weight: bold; }
+</style>
+<script src="data.js"></script>
+</head>
+<body>
+<header>
+  <strong>Thời Trang Xanh</strong>
+  <nav><a href="index.html">Sản phẩm</a> · <a id="cart-link" href="cart.html">Giỏ hàng</a></nav>
+</header>
+<main>
+  <h1 style="padding: 0 24px">Tất cả sản phẩm</h1>
+  <div class="toolbar">
+    <label>Danh mục
+      <select id="cat">
+        <option value="">Tất cả</option>
+        <option value="ao">Áo</option>
+        <option value="quan">Quần</option>
+        <option value="giay">Giày dép</option>
+        <option value="phukien">Phụ kiện</option>
+      </select>
+    </label>
+    <label>Sắp xếp
+      <select id="sort">
+        <option value="">Mặc định</option>
+        <option value="asc">Giá tăng dần</option>
+        <option value="desc">Giá giảm dần</option>
+      </select>
+    </label>
+    <label>Tìm <input id="q" type="search" placeholder="Tên sản phẩm"></label>
+  </div>
+  <p id="count" style="padding: 0 24px"></p>
+  <div class="grid" id="grid"></div>
+</main>
+<script>
+function fold(s) { return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D").toLowerCase(); }
+function render() {
+  var cat = document.getElementById("cat").value;
+  var sort = document.getElementById("sort").value;
+  var q = fold(document.getElementById("q").value.trim());
+  var list = PRODUCTS.filter(function (p) { return (!cat || p.cat === cat) && (!q || fold(p.name).indexOf(q) >= 0); });
+  if (sort === "asc") list.sort(function (a, b) { return a.price - b.price; });
+  if (sort === "desc") list.sort(function (a, b) { return b.price - a.price; });
+  document.getElementById("count").textContent = list.length + " sản phẩm";
+  document.getElementById("grid").innerHTML = list.map(function (p) {
+    return '<article class="card"><h2 style="font-size:16px"><a href="product.html?id=' + p.id + '">' + p.name +
+      '</a></h2><p>' + CATEGORIES[p.cat] + '</p><p class="price">' + vnd(p.price) + '</p></article>';
+  }).join("");
+}
+["cat", "sort"].forEach(function (id) { document.getElementById(id).addEventListener("change", render); });
+document.getElementById("q").addEventListener("input", render);
+render();
+header();
+</script>
+</body>
+</html>

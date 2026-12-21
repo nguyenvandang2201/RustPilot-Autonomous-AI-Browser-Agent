@@ -1,4 +1,13 @@
-//! The agent loop: context management, planning, evaluation and recovery.
-//!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 1 (task T10);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! The agent loop: model turns, tool calls with policy and approvals, budgets, the judge,
+//! and the trace of each run.
+
+pub mod agent;
+pub mod executor;
+pub mod judge;
+pub mod prompt;
+pub mod trace;
+
+pub use agent::{AgentDeps, TaskResult, run_task, run_task_with_id};
+pub use executor::Executor;
+pub use judge::{AcceptAll, Evidence, Judge, LlmJudge, Verdict};
+pub use trace::{EventSink, Redactor, TraceWriter};

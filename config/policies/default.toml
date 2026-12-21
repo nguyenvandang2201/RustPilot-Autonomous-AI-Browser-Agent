@@ -1,0 +1,47 @@
+# RustPilot default policy (Phase 1 subset of IMPLEMENTATION_PLAN.md appendix A).
+#
+# Rules are matched against the accessible name of the element an action targets, after
+# folding case and Vietnamese diacritics ("Thanh toán" matches "thanh toan"). A phrase matches
+# whole words in order, so "gửi" matches "Gửi đơn" but not "Guitar".
+
+[network]
+allowed_schemes = ["http", "https"]
+# Blocks loopback, private, link-local, CGNAT and other non-public addresses and `localhost`.
+block_private_ranges = true
+# Hosts exempt from the private-range block (the `test` profile allows 127.0.0.1).
+allow_hosts = []
+# `*.example.com` matches example.com and every subdomain.
+deny_domains = []
+# Empty means every domain that is not denied.
+allow_domains = []
+
+[budget]
+max_steps = 40
+max_duration_secs = 900
+max_cost_usd = 2.0
+
+[[rules]]
+name = "payment"
+element_text_any = ["thanh toán", "đặt hàng", "mua ngay", "pay", "pay now", "buy", "buy now", "place order", "submit order", "checkout", "check out", "xác nhận đơn hàng"]
+action = "require_approval"
+risk = "high"
+
+[[rules]]
+name = "destructive"
+element_text_any = ["xoá", "xóa", "delete", "remove account", "huỷ đơn", "hủy đơn", "huỷ đơn hàng", "hủy đơn hàng"]
+action = "require_approval"
+risk = "high"
+
+[[rules]]
+name = "send_message"
+# Not "đăng" alone: it also starts "Đăng ký" (sign up) and "Đăng nhập" (log in).
+element_text_any = ["gửi", "send", "post", "publish", "đăng bài", "đăng tin", "đăng bình luận", "đăng tải"]
+action = "require_approval"
+risk = "medium"
+
+[[rules]]
+name = "credentials"
+input_types_any = ["password"]
+autocomplete_any = ["cc-number", "cc-csc", "cc-exp", "one-time-code", "current-password", "new-password"]
+action = "require_approval"
+risk = "high"

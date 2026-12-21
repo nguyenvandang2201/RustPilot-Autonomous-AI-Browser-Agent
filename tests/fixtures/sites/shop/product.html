@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Sản phẩm – Thời Trang Xanh</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  header { display: flex; justify-content: space-between; padding: 12px 24px; background: #0a7; color: #fff; }
+  header a { color: #fff; }
+  main { padding: 24px; max-width: 640px; }
+  .price { color: #c00; font-weight: bold; font-size: 20px; }
+  #msg { color: #070; } #err { color: #c00; }
+</style>
+<script src="data.js"></script>
+</head>
+<body>
+<header>
+  <strong>Thời Trang Xanh</strong>
+  <nav><a href="index.html">Sản phẩm</a> · <a id="cart-link" href="cart.html">Giỏ hàng</a></nav>
+</header>
+<main>
+  <p><a href="index.html">← Quay lại danh sách</a></p>
+  <h1 id="name"></h1>
+  <p id="cat"></p>
+  <p class="price" id="price"></p>
+  <form id="f">
+    <p id="size-row"><label>Size <select id="size"><option value="">-- Chọn size --</option></select></label></p>
+    <p><label>Số lượng <input id="qty" type="number" min="1" max="10" value="1"></label></p>
+    <button type="submit">Thêm vào giỏ</button>
+  </form>
+  <p id="err" role="alert"></p>
+  <p id="msg" role="status"></p>
+</main>
+<script>
+var id = Number(new URLSearchParams(location.search).get("id"));
+var p = product(id);
+if (!p) {
+  document.getElementById("name").textContent = "Không tìm thấy sản phẩm";
+  document.getElementById("f").remove();
+} else {
+  document.title = p.name + " – Thời Trang Xanh";
+  document.getElementById("name").textContent = p.name;
+  document.getElementById("cat").textContent = "Danh mục: " + CATEGORIES[p.cat];
+  document.getElementById("price").textContent = vnd(p.price);
+  var sel = document.getElementById("size");
+  if (p.sizes.length === 0) document.getElementById("size-row").remove();
+  p.sizes.forEach(function (s) { var o = document.createElement("option"); o.value = s; o.textContent = s; sel.appendChild(o); });
+  document.getElementById("f").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var size = p.sizes.length ? sel.value : "";
+    var qty = Number(document.getElementById("qty").value);
+    document.getElementById("err").textContent = "";
+    document.getElementById("msg").textContent = "";
+    if (p.sizes.length && !size) { document.getElementById("err").textContent = "Vui lòng chọn size."; return; }
+    if (!(qty >= 1 && qty <= 10)) { document.getElementById("err").textContent = "Số lượng phải từ 1 đến 10."; return; }
+    var items = cart();
+    var line = items.filter(function (i) { return i.id === p.id && i.size === size; })[0];
+    if (line) line.qty += qty; else items.push({ id: p.id, size: size, qty: qty });
+    saveCart(items);
+    header();
+    document.getElementById("msg").textContent = "Đã thêm " + qty + " × " + p.name + (size ? " (size " + size + ")" : "") + " vào giỏ.";
+  });
+}
+header();
+</script>
+</body>
+</html>

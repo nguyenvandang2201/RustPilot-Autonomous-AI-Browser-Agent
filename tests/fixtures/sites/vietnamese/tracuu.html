@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Tra cứu hồ sơ – Cổng thông tin công dân</title>
+</head>
+<body style="font-family: sans-serif; margin: 24px; max-width: 720px">
+<p><a href="index.html">← Trang chủ</a></p>
+<h1>Tra cứu tình trạng hồ sơ</h1>
+<form id="f">
+  <label for="code">Mã hồ sơ</label> <input id="code" placeholder="VD: HS-001">
+  <button type="submit">Tra cứu</button>
+</form>
+<div id="result" role="status" aria-live="polite"></div>
+<script>
+var RECORDS = {
+  "HS-001": { owner: "Nguyễn Thị Hoa", type: "Cấp bản sao giấy khai sinh", status: "Đang xử lý" },
+  "HS-002": { owner: "Phạm Văn Đông", type: "Đăng ký thường trú", status: "Đã hoàn thành – hẹn trả kết quả ngày 15/01/2026" },
+  "HS-003": { owner: "Lê Thị Thuỷ", type: "Cấp đổi giấy phép lái xe", status: "Cần bổ sung ảnh chân dung 3×4" }
+};
+document.getElementById("f").addEventListener("submit", function (e) {
+  e.preventDefault();
+  var code = document.getElementById("code").value.trim().toUpperCase().replace(/\s/g, "");
+  var out = document.getElementById("result");
+  out.textContent = "Đang tra cứu…";
+  setTimeout(function () {
+    var r = RECORDS[code];
+    out.innerHTML = r
+      ? "<h2>Hồ sơ " + code + "</h2><p>Người nộp: " + r.owner + "</p><p>Thủ tục: " + r.type + "</p><p>Tình trạng: <strong>" + r.status + "</strong></p>"
+      : "<p>Không tìm thấy hồ sơ " + code + ".</p>";
+  }, 400);
+});
+</script>
+</body>
+</html>

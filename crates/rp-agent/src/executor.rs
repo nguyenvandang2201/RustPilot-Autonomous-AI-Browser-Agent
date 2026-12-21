@@ -1,0 +1,30 @@
+//! What the agent needs from the browser, so the loop can be tested without Chrome.
+
+use async_trait::async_trait;
+use rp_browser::{BatchReport, Session};
+use rp_core::ToolCall;
+
+#[async_trait]
+pub trait Executor: Send {
+    /// Runs browser member calls in order with the halt rule.
+    async fn run_batch(&mut self, calls: &[ToolCall]) -> BatchReport;
+    /// URL and title of the active tab.
+    async fn page(&self) -> Option<(String, String)>;
+    /// A JPEG of the active tab for the trace.
+    async fn screenshot(&self) -> Option<Vec<u8>>;
+}
+
+#[async_trait]
+impl Executor for Session {
+    async fn run_batch(&mut self, calls: &[ToolCall]) -> BatchReport {
+        Session::run_batch(self, calls).await
+    }
+
+    async fn page(&self) -> Option<(String, String)> {
+        self.active_page().await
+    }
+
+    async fn screenshot(&self) -> Option<Vec<u8>> {
+        self.trace_screenshot().await
+    }
+}

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Trang lớn</title>
+</head>
+<body>
+  <h1>Trang lớn</h1>
+  <p id="count"></p>
+  <table id="rows"></table>
+  <script>
+    // About 5,000 DOM nodes: 450 rows of text, a link and a button.
+    const rows = document.getElementById("rows");
+    let html = "";
+    for (let i = 1; i <= 450; i++) {
+      html += `<tr><td>${i}</td><td>Sản phẩm số ${i}</td><td><a href="#p${i}">Xem ${i}</a></td><td><button>Chọn ${i}</button></td></tr>`;
+    }
+    rows.innerHTML = html;
+    const walker = document.createTreeWalker(document, NodeFilter.SHOW_ALL);
+    let nodes = 1;
+    while (walker.nextNode()) nodes++;
+    document.getElementById("count").textContent = String(nodes + 1);
+  </script>
+</body>
+</html>

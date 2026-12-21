@@ -8,6 +8,17 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+rp-core.workspace = true
+rp-llm.workspace = true
+rp-perception.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
 
 [lints]
 workspace = true

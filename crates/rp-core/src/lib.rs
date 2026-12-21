@@ -1,4 +1,20 @@
-//! Domain types and ports (traits) shared by every RustPilot crate; no I/O.
+//! Domain types and ports (traits) shared by every RustPilot crate.
 //!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 1 (task T1);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! This crate does no I/O and does not depend on tokio or on the CDP client, so the
+//! perception, policy and agent logic built on it can be tested without a browser.
+
+pub mod action;
+pub mod event;
+pub mod ids;
+pub mod outcome;
+pub mod ports;
+pub mod task;
+
+pub use action::{BrowserAction, Invocation, ParseError, ReadFilter, ScrollDirection, Target};
+pub use event::{EventEnvelope, TaskEvent};
+pub use ids::TaskId;
+pub use outcome::{BrowserState, ContentBlock, StateChange, TabEntry, ToolCall, ToolOutcome};
+pub use ports::{
+    ActionContext, ApprovalRequest, Approver, Decision, ElementInfo, Human, Policy, RiskLevel,
+};
+pub use task::{FailureKind, Limits, TaskSpec, TaskStatus};

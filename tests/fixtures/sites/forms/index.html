@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Tạo tài khoản – Câu lạc bộ Đọc Sách</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; max-width: 640px; }
+  .row { margin: 10px 0; }
+  .error { color: #c00; font-size: 13px; }
+  fieldset { margin: 10px 0; }
+</style>
+</head>
+<body>
+<nav><a href="index.html">Tạo tài khoản</a> · <a href="login.html">Đăng nhập</a> · <a href="booking.html">Đặt lịch hẹn</a></nav>
+<h1>Tạo tài khoản thành viên</h1>
+<form id="f" novalidate>
+  <div class="row"><label for="fullname">Họ và tên</label> <input id="fullname" required> <span class="error" id="e-fullname"></span></div>
+  <div class="row"><label for="email">Email</label> <input id="email" type="email" required> <span class="error" id="e-email"></span></div>
+  <div class="row"><label for="phone">Số điện thoại</label> <input id="phone" type="tel"> <span class="error" id="e-phone"></span></div>
+  <fieldset>
+    <legend>Giới tính</legend>
+    <label><input type="radio" name="gender" value="Nam"> Nam</label>
+    <label><input type="radio" name="gender" value="Nữ"> Nữ</label>
+    <label><input type="radio" name="gender" value="Khác"> Khác</label>
+  </fieldset>
+  <div class="row"><label for="dob">Ngày sinh</label> <input id="dob" type="date"></div>
+  <div class="row"><label for="city">Tỉnh/Thành phố</label>
+    <select id="city"><option value="">-- Chọn --</option><option>Hà Nội</option><option>Hải Phòng</option><option>Đà Nẵng</option><option>TP Hồ Chí Minh</option><option>Cần Thơ</option></select>
+  </div>
+  <fieldset>
+    <legend>Thể loại yêu thích</legend>
+    <label><input type="checkbox" name="genre" value="Tiểu thuyết"> Tiểu thuyết</label>
+    <label><input type="checkbox" name="genre" value="Khoa học"> Khoa học</label>
+    <label><input type="checkbox" name="genre" value="Lịch sử"> Lịch sử</label>
+    <label><input type="checkbox" name="genre" value="Thiếu nhi"> Thiếu nhi</label>
+  </fieldset>
+  <div class="row"><label><input type="checkbox" id="terms"> Tôi đồng ý với điều lệ câu lạc bộ</label> <span class="error" id="e-terms"></span></div>
+  <button type="submit">Tạo tài khoản</button>
+</form>
+<div id="result" role="status"></div>
+<script>
+function setErr(id, text) { document.getElementById("e-" + id).textContent = text; return !text; }
+document.getElementById("f").addEventListener("submit", function (e) {
+  e.preventDefault();
+  var name = document.getElementById("fullname").value.trim();
+  var email = document.getElementById("email").value.trim();
+  var phone = document.getElementById("phone").value.replace(/\s/g, "");
+  var ok = true;
+  ok = setErr("fullname", name ? "" : "Vui lòng nhập họ và tên.") && ok;
+  ok = setErr("email", /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? "" : "Email không hợp lệ.") && ok;
+  ok = setErr("phone", !phone || /^0\d{9}$/.test(phone) ? "" : "Số điện thoại phải gồm 10 chữ số, bắt đầu bằng 0.") && ok;
+  ok = setErr("terms", document.getElementById("terms").checked ? "" : "Bạn cần đồng ý với điều lệ.") && ok;
+  if (!ok) return;
+  var genres = Array.prototype.map.call(document.querySelectorAll("input[name=genre]:checked"), function (c) { return c.value; });
+  var g = document.querySelector("input[name=gender]:checked");
+  var city = document.getElementById("city").value;
+  document.getElementById("f").hidden = true;
+  document.getElementById("result").innerHTML = "<h2>Tạo tài khoản thành công</h2><p>Thành viên: " + name + " &lt;" + email + "&gt;</p>" +
+    "<p>Giới tính: " + (g ? g.value : "–") + " · Thành phố: " + (city || "–") + "</p>" +
+    "<p>Thể loại yêu thích: " + (genres.join(", ") || "–") + "</p><p>Mã thành viên: TV-" + (1000 + email.length) + "</p>";
+});
+</script>
+</body>
+</html>

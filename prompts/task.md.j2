@@ -1,0 +1,9 @@
+<task>
+{{ prompt }}
+</task>
+{%- if start_url %}
+
+The browser has already opened {{ start_url }}{% if start_error %}, but loading it failed: {{ start_error }}{% endif %}.
+{%- endif %}
+
+You have at most {{ max_steps }} turns.

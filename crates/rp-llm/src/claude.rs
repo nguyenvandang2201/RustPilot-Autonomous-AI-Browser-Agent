@@ -1,0 +1,389 @@
+//! Claude through the official `anthropic` SDK and `browser_toolset_20260801`.
+
+use std::collections::BTreeMap;
+
+use anthropic::Client;
+use anthropic::types::beta::messages::{
+    BetaBrowserToolset20260801, BetaCacheControl, BetaContentBlock, BetaEffortLevel,
+    BetaFallbacksParam, BetaJsonOutputFormat, BetaMessage, BetaMessageParam, BetaOutputConfig,
+    BetaStopReason, BetaThinkingConfigAdaptive, BetaThinkingConfigParam, BetaThinkingDisplayMode,
+    BetaTool, BetaToolInputSchema, BetaToolResultBlockParam, BetaToolResultBlockParamContentItem,
+    MessageCreateParams,
+};
+use async_trait::async_trait;
+use rp_core::{ContentBlock, ToolCall, ToolOutcome};
+use serde_json::{Value, json};
+
+use crate::types::{
+    AssistantTurn, LlmError, LlmProvider, LlmSession, Pricing, SessionSetup, StopReason,
+    StructuredRequest, Usage,
+};
+
+/// Beta header for server-side fallbacks after a refusal.
+pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+
+/// The Claude provider.
+pub struct ClaudeProvider {
+    client: Client,
+    pricing: BTreeMap<String, Pricing>,
+}
+
+impl ClaudeProvider {
+    /// Credentials come from `ANTHROPIC_API_KEY` or the `ant auth login` profile.
+    pub fn from_env(pricing: BTreeMap<String, Pricing>) -> Result<Self, LlmError> {
+        let client = Client::from_env().map_err(|e| {
+            LlmError::Credentials(format!(
+                "{e}. Run `ant auth login`, or set ANTHROPIC_API_KEY"
+            ))
+        })?;
+        Ok(Self { client, pricing })
+    }
+
+    /// Uses a ready client (the SDK mock in tests).
+    #[must_use]
+    pub fn with_client(client: Client, pricing: BTreeMap<String, Pricing>) -> Self {
+        Self { client, pricing }
+    }
+}
+
+fn effort(level: Option<&str>) -> Option<BetaEffortLevel> {
+    Some(match level? {
+        "low" => BetaEffortLevel::Low,
+        "medium" => BetaEffortLevel::Medium,
+        "high" => BetaEffortLevel::High,
+        "xhigh" => BetaEffortLevel::XHigh,
+        "max" => BetaEffortLevel::Max,
+        _ => return None,
+    })
+}
+
+fn usage_of(reply: &BetaMessage, pricing: &BTreeMap<String, Pricing>) -> Usage {
+    let u = &reply.usage;
+    let n = |v: i64| u64::try_from(v).unwrap_or(0);
+    let input = n(u.input_tokens);
+    let output = n(u.output_tokens);
+    let read = n(u.cache_read_input_tokens.unwrap_or(0));
+    let write = n(u.cache_creation_input_tokens.unwrap_or(0));
+    let model = reply.model.to_string();
+    let cost = crate::config::price_for(pricing, &model)
+        .map_or(0.0, |p| p.cost(input, output, read, write));
+    Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        cost_usd: cost,
+    }
+}
+
+fn stop_of(reason: Option<&BetaStopReason>) -> StopReason {
+    match reason {
+        Some(BetaStopReason::ToolUse) => StopReason::ToolUse,
+        Some(BetaStopReason::EndTurn) => StopReason::EndTurn,
+        Some(BetaStopReason::PauseTurn) => StopReason::PauseTurn,
+        Some(BetaStopReason::MaxTokens) => StopReason::MaxTokens,
+        Some(BetaStopReason::Refusal) => StopReason::Refusal,
+        _ => StopReason::Other,
+    }
+}
+
+/// Keeps only the last attempt after a server-side fallback: earlier blocks came from the
+/// model that refused and are not sent back (ADR-003).
+fn drop_refused_attempt(reply: &mut BetaMessage) -> bool {
+    match reply.content.iter().rposition(|b| b.kind() == "fallback") {
+        Some(last) => {
+            reply.content.drain(..last);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Streams one request and returns the whole reply.
+async fn stream(client: &Client, params: &MessageCreateParams) -> Result<BetaMessage, LlmError> {
+    let mut s = client
+        .beta()
+        .messages()
+        .create_stream(params)
+        .accumulate()
+        .await
+        .map_err(|e| LlmError::Api(e.to_string()))?;
+    while s
+        .try_next()
+        .await
+        .map_err(|e| LlmError::Api(e.to_string()))?
+        .is_some()
+    {}
+    s.final_message()
+        .await
+        .map_err(|e| LlmError::Api(e.to_string()))
+}
+
+/// Builds the `tool_result` blocks for a batch, in call order.
+pub(crate) fn tool_results(outcomes: &[ToolOutcome]) -> Vec<BetaToolResultBlockParam> {
+    outcomes
+        .iter()
+        .map(|o| {
+            let mut r = BetaToolResultBlockParam::new(o.call_id.clone());
+            for block in &o.content {
+                let raw = match block {
+                    ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+                    ContentBlock::Image {
+                        media_type, data, ..
+                    } => json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": media_type, "data": data }
+                    }),
+                };
+                r = r.add_block(BetaToolResultBlockParamContentItem::from_raw(raw));
+            }
+            if let Some(state) = o.browser_state.as_ref().filter(|_| !o.is_error) {
+                r = r.add_block(BetaToolResultBlockParamContentItem::from_raw(
+                    browser_state_json(state),
+                ));
+            }
+            if o.is_error {
+                r = r.is_error(true);
+            }
+            if let Some(ts) = &o.toolset {
+                r = r.toolset_name(ts.clone());
+            }
+            r
+        })
+        .collect()
+}
+
+/// The `browser_state` block; `state_changes` is left out when empty.
+pub(crate) fn browser_state_json(state: &rp_core::BrowserState) -> Value {
+    let mut v = json!({
+        "type": "browser_state",
+        "tabs": state.tabs,
+    });
+    if !state.state_changes.is_empty() {
+        v["state_changes"] = json!(state.state_changes);
+    }
+    v
+}
+
+impl ClaudeProvider {
+    fn base_params(
+        &self,
+        settings: &crate::types::ModelSettings,
+        messages: Vec<BetaMessageParam>,
+    ) -> MessageCreateParams {
+        let mut config = BetaOutputConfig::new();
+        if let Some(e) = effort(settings.effort.as_deref()) {
+            config = config.effort(e);
+        }
+        MessageCreateParams::new(
+            settings.model.clone(),
+            messages,
+            i64::from(settings.max_tokens),
+        )
+        .add_beta(FALLBACK_BETA)
+        .fallbacks(BetaFallbacksParam::Default)
+        .output_config(config)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ClaudeProvider {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    fn start(&self, setup: SessionSetup) -> Result<Box<dyn LlmSession>, LlmError> {
+        let mut params = self
+            .base_params(
+                &setup.settings,
+                vec![BetaMessageParam::user(setup.task.clone())],
+            )
+            .system(setup.system.clone())
+            // Adaptive thinking (the only mode on Opus 5.5) with readable summaries for the trace.
+            .thinking(BetaThinkingConfigParam::Adaptive(
+                BetaThinkingConfigAdaptive::new()
+                    .display(BetaThinkingDisplayMode::from_raw("summarized")),
+            ))
+            // Top-level auto-caching: the breakpoint follows the end of the growing history.
+            .cache_control(BetaCacheControl::ephemeral())
+            .add_tool(BetaBrowserToolset20260801::new());
+        // Tools sorted by name: a stable prefix for caching.
+        let mut tools = setup.tools.clone();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        for t in tools {
+            params = params.add_tool(
+                BetaTool::new(t.name, BetaToolInputSchema::from_raw(t.input_schema))
+                    .description(t.description)
+                    .strict(true)
+                    .eager_input_streaming(true),
+            );
+        }
+        Ok(Box::new(ClaudeSession {
+            client: self.client.clone(),
+            pricing: self.pricing.clone(),
+            params,
+            last_role: Role::User,
+            pending_notes: Vec::new(),
+        }))
+    }
+
+    async fn structured(&self, request: StructuredRequest) -> Result<(Value, Usage), LlmError> {
+        let mut config = BetaOutputConfig::new().format(BetaJsonOutputFormat::new(request.schema));
+        if let Some(e) = effort(request.settings.effort.as_deref()) {
+            config = config.effort(e);
+        }
+        let params = MessageCreateParams::new(
+            request.settings.model.clone(),
+            [BetaMessageParam::user(request.prompt)],
+            i64::from(request.settings.max_tokens),
+        )
+        .system(request.system)
+        .add_beta(FALLBACK_BETA)
+        .fallbacks(BetaFallbacksParam::Default)
+        .output_config(config);
+        let mut reply = stream(&self.client, &params).await?;
+        drop_refused_attempt(&mut reply);
+        let usage = usage_of(&reply, &self.pricing);
+        if stop_of(reply.stop_reason.as_ref()) == StopReason::Refusal {
+            return Err(LlmError::Api("the model refused the request".into()));
+        }
+        let text = reply.text();
+        let value = serde_json::from_str(&text)
+            .map_err(|e| LlmError::Decode(format!("structured output is not JSON: {e}")))?;
+        Ok((value, usage))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+}
+
+pub struct ClaudeSession {
+    client: Client,
+    pricing: BTreeMap<String, Pricing>,
+    params: MessageCreateParams,
+    last_role: Role,
+    /// Operator notes waiting for the next request. A system message must follow a user message
+    /// and be followed by the model's turn, so the notes are sent together just before it.
+    pending_notes: Vec<String>,
+}
+
+impl ClaudeSession {
+    fn push(&mut self, message: BetaMessageParam, role: Role) {
+        let params = std::mem::replace(
+            &mut self.params,
+            MessageCreateParams::new(String::new(), Vec::<BetaMessageParam>::new(), 0),
+        );
+        self.params = params.add_message(message);
+        self.last_role = role;
+    }
+
+    fn take_notes(&mut self) -> Option<String> {
+        if self.pending_notes.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending_notes).join("\n\n"))
+        }
+    }
+
+    fn flush_notes(&mut self) {
+        let Some(notes) = self.take_notes() else {
+            return;
+        };
+        if self.last_role == Role::User {
+            self.push(BetaMessageParam::system(notes), Role::Assistant);
+            // The system message must be followed by the model's turn: next_turn comes next.
+        } else {
+            self.push(
+                BetaMessageParam::user(format!("[RustPilot] {notes}")),
+                Role::User,
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl LlmSession for ClaudeSession {
+    async fn next_turn(&mut self) -> Result<AssistantTurn, LlmError> {
+        self.flush_notes();
+        let mut reply = stream(&self.client, &self.params).await?;
+        let fell_back = drop_refused_attempt(&mut reply);
+        // The API rejects empty text blocks in requests.
+        reply
+            .content
+            .retain(|b| !matches!(b, BetaContentBlock::Text(t) if t.text.is_empty()));
+
+        let usage = usage_of(&reply, &self.pricing);
+        let stop = stop_of(reply.stop_reason.as_ref());
+        let thinking = reply
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                BetaContentBlock::Thinking(t) if !t.thinking.is_empty() => Some(t.thinking.clone()),
+                _ => None,
+            })
+            .collect();
+        let tool_calls = reply
+            .tool_uses()
+            .map(|t| ToolCall {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                input: t.input.clone(),
+                toolset: t.toolset_name.clone(),
+            })
+            .collect();
+        let turn = AssistantTurn {
+            text: reply.text(),
+            thinking,
+            tool_calls,
+            stop,
+            usage,
+            model: reply.model.to_string(),
+            fell_back,
+        };
+        if !reply.content.is_empty() {
+            self.push(reply.into(), Role::Assistant);
+        }
+        Ok(turn)
+    }
+
+    fn push_tool_results(&mut self, outcomes: &[ToolOutcome]) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let results = tool_results(outcomes);
+        match self.take_notes() {
+            // Notes from before the results ride along as a text block after them.
+            Some(notes) => {
+                let mut content: Vec<Value> = results
+                    .iter()
+                    .filter_map(|r| serde_json::to_value(r).ok())
+                    .collect();
+                content.push(json!({ "type": "text", "text": format!("[RustPilot] {notes}") }));
+                self.push(
+                    BetaMessageParam::from_raw(json!({ "role": "user", "content": content })),
+                    Role::User,
+                );
+            }
+            None => self.push(BetaMessageParam::user(results), Role::User),
+        }
+    }
+
+    fn push_system(&mut self, text: &str) {
+        self.pending_notes.push(text.to_owned());
+    }
+
+    fn push_user(&mut self, text: &str) {
+        let text = match self.take_notes() {
+            Some(notes) => format!("[RustPilot] {notes}\n\n{text}"),
+            None => text.to_owned(),
+        };
+        self.push(BetaMessageParam::user(text), Role::User);
+    }
+
+    fn transcript(&self) -> Value {
+        serde_json::to_value(&self.params).unwrap_or(Value::Null)
+    }
+}

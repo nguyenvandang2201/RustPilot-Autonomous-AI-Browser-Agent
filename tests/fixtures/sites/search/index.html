@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Góc Chia Sẻ – Tìm kiếm bài viết</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; max-width: 760px; }
+  .hit { border-bottom: 1px solid #eee; padding: 8px 0; }
+  .meta { color: #666; font-size: 13px; }
+</style>
+<script src="data.js"></script>
+</head>
+<body>
+<h1>Góc Chia Sẻ</h1>
+<form id="f" role="search">
+  <input id="q" type="search" aria-label="Từ khoá" placeholder="Nhập từ khoá…">
+  <select id="cat" aria-label="Chuyên mục">
+    <option value="">Tất cả chuyên mục</option>
+    <option>Lập trình</option>
+    <option>Ẩm thực</option>
+    <option>Du lịch</option>
+  </select>
+  <button type="submit">Tìm</button>
+</form>
+<p id="summary" role="status"></p>
+<div id="hits"></div>
+<nav aria-label="Phân trang"><button id="prev">Trang trước</button> <span id="page"></span> <button id="next">Trang sau</button></nav>
+<script>
+var PER_PAGE = 5;
+var params = new URLSearchParams(location.search);
+var q = params.get("q") || "";
+var cat = params.get("cat") || "";
+var page = Math.max(1, Number(params.get("page") || 1));
+document.getElementById("q").value = q;
+document.getElementById("cat").value = cat;
+var words = fold(q).split(/\s+/).filter(Boolean);
+var hits = ARTICLES.filter(function (a) {
+  var text = fold(a.title + " " + a.body + " " + a.author);
+  return (!cat || a.cat === cat) && words.every(function (w) { return text.indexOf(w) >= 0; });
+});
+var pages = Math.max(1, Math.ceil(hits.length / PER_PAGE));
+page = Math.min(page, pages);
+document.getElementById("summary").textContent = "Tìm thấy " + hits.length + " bài viết" + (q ? " cho “" + q + "”" : "") + (cat ? " trong chuyên mục " + cat : "") + ".";
+document.getElementById("hits").innerHTML = hits.slice((page - 1) * PER_PAGE, page * PER_PAGE).map(function (a) {
+  return '<div class="hit"><h2 style="font-size:17px;margin:0"><a href="article.html?id=' + a.id + '">' + a.title + '</a></h2>' +
+    '<div class="meta">' + a.cat + " · " + a.author + " · " + vnDate(a.date) + "</div><p>" + a.body.slice(0, 90) + "…</p></div>";
+}).join("");
+document.getElementById("page").textContent = "Trang " + page + "/" + pages;
+function go(p) {
+  var u = new URLSearchParams({ q: q, cat: cat, page: String(p) });
+  location.search = u.toString();
+}
+var prev = document.getElementById("prev"), next = document.getElementById("next");
+prev.disabled = page <= 1; next.disabled = page >= pages;
+prev.onclick = function () { go(page - 1); };
+next.onclick = function () { go(page + 1); };
+document.getElementById("f").addEventListener("submit", function (e) {
+  e.preventDefault();
+  location.search = new URLSearchParams({ q: document.getElementById("q").value, cat: document.getElementById("cat").value }).toString();
+});
+</script>
+</body>
+</html>

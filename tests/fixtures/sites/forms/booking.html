@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Đặt lịch hẹn – Phòng khám Bình An</title>
+<style> .step[hidden] { display: none; } #err { color: #c00; } </style>
+</head>
+<body style="font-family: sans-serif; margin: 24px; max-width: 560px">
+<nav><a href="index.html">Tạo tài khoản</a> · <a href="login.html">Đăng nhập</a> · <a href="booking.html">Đặt lịch hẹn</a></nav>
+<h1>Đặt lịch hẹn khám</h1>
+<p id="progress">Bước 1/3</p>
+<section class="step" id="s1">
+  <h2>Chọn dịch vụ</h2>
+  <p><label>Dịch vụ
+    <select id="service"><option value="">-- Chọn --</option><option value="1">Khám tổng quát</option><option value="2">Khám răng</option><option value="3">Khám mắt</option></select>
+  </label></p>
+  <p><label>Ngày khám <input id="day" type="date" min="2026-01-01" max="2026-12-31"></label></p>
+  <button id="n1">Tiếp tục</button>
+</section>
+<section class="step" id="s2" hidden>
+  <h2>Thông tin bệnh nhân</h2>
+  <p><label>Họ tên <input id="pname"></label></p>
+  <p><label>Số điện thoại <input id="pphone" type="tel"></label></p>
+  <button id="b2">Quay lại</button> <button id="n2">Tiếp tục</button>
+</section>
+<section class="step" id="s3" hidden>
+  <h2>Xác nhận</h2>
+  <div id="summary"></div>
+  <button id="b3">Quay lại</button> <button id="confirm">Xác nhận lịch hẹn</button>
+</section>
+<p id="err" role="alert"></p>
+<div id="result" role="status"></div>
+<script>
+var SERVICES = { "1": "Khám tổng quát", "2": "Khám răng", "3": "Khám mắt" };
+function show(n) {
+  ["s1", "s2", "s3"].forEach(function (id, i) { document.getElementById(id).hidden = i !== n - 1; });
+  document.getElementById("progress").textContent = "Bước " + n + "/3";
+  document.getElementById("err").textContent = "";
+}
+function vnDate(iso) { var p = iso.split("-"); return p[2] + "/" + p[1] + "/" + p[0]; }
+var err = function (t) { document.getElementById("err").textContent = t; };
+document.getElementById("n1").onclick = function () {
+  if (!document.getElementById("service").value) return err("Vui lòng chọn dịch vụ.");
+  var d = document.getElementById("day").value;
+  if (!d || d < "2026-01-01" || d > "2026-12-31") return err("Vui lòng chọn ngày khám trong năm 2026.");
+  show(2);
+};
+document.getElementById("b2").onclick = function () { show(1); };
+document.getElementById("n2").onclick = function () {
+  if (!document.getElementById("pname").value.trim()) return err("Vui lòng nhập họ tên.");
+  if (!/^0\d{9}$/.test(document.getElementById("pphone").value.replace(/\s/g, ""))) return err("Số điện thoại phải gồm 10 chữ số.");
+  var s = document.getElementById("service").value;
+  document.getElementById("summary").innerHTML = "<p>Dịch vụ: " + SERVICES[s] + "</p><p>Ngày: " + vnDate(document.getElementById("day").value) +
+    "</p><p>Bệnh nhân: " + document.getElementById("pname").value.trim() + " – " + document.getElementById("pphone").value.trim() + "</p>";
+  show(3);
+};
+document.getElementById("b3").onclick = function () { show(2); };
+document.getElementById("confirm").onclick = function () {
+  var s = document.getElementById("service").value;
+  document.getElementById("s3").hidden = true;
+  document.getElementById("progress").textContent = "Hoàn tất";
+  document.getElementById("result").innerHTML = "<h2>Đặt lịch thành công</h2><p>Mã lịch hẹn: <strong>BK-100" + s + "</strong></p>" + document.getElementById("summary").innerHTML;
+};
+</script>
+</body>
+</html>

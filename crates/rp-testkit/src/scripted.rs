@@ -1,0 +1,221 @@
+//! A scripted language model: each turn is a closure that sees the results of the last turn.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use rp_core::{ToolCall, ToolOutcome};
+use rp_llm::{
+    AssistantTurn, LlmError, LlmProvider, LlmSession, SessionSetup, StopReason, StructuredRequest,
+    Usage,
+};
+use serde_json::{Value, json};
+
+/// What a scripted turn can look at.
+pub struct View<'a> {
+    /// 0 for the first turn.
+    pub turn: usize,
+    pub task: &'a str,
+    /// Results of the previous turn's calls.
+    pub results: &'a [ToolOutcome],
+    /// Operator notes and user messages pushed since the previous turn.
+    pub notes: &'a [String],
+}
+
+impl View<'_> {
+    /// All result text of the previous turn.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.results
+            .iter()
+            .map(ToolOutcome::joined_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The reference on the first line of the previous results that contains `needle`.
+    #[must_use]
+    pub fn ref_of(&self, needle: &str) -> Option<String> {
+        find_ref(&self.text(), needle)
+    }
+}
+
+/// The reference (`ref_N`) on the first line of `text` that contains `needle`.
+#[must_use]
+pub fn find_ref(text: &str, needle: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .find(|l| l.contains(needle) && l.contains("[ref_"))?;
+    let start = line.rfind("[ref_")? + 1;
+    let end = start + line[start..].find(']')?;
+    Some(line[start..end].to_owned())
+}
+
+pub type Step = Box<dyn FnMut(&View<'_>) -> AssistantTurn + Send>;
+
+/// A turn that calls browser members, in order.
+#[must_use]
+pub fn calls(list: Vec<(&str, Value)>) -> AssistantTurn {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let tool_calls = list
+        .into_iter()
+        .map(|(name, input)| ToolCall {
+            id: format!(
+                "toolu_{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            toolset: rp_llm::tools::is_browser_member(name).then(|| "browser".to_owned()),
+            name: name.to_owned(),
+            input,
+        })
+        .collect();
+    AssistantTurn {
+        text: String::new(),
+        thinking: vec![],
+        tool_calls,
+        stop: StopReason::ToolUse,
+        usage: Usage::default(),
+        model: "scripted".into(),
+        fell_back: false,
+    }
+}
+
+/// A final answer.
+#[must_use]
+pub fn answer(text: &str) -> AssistantTurn {
+    AssistantTurn {
+        text: text.to_owned(),
+        thinking: vec![],
+        tool_calls: vec![],
+        stop: StopReason::EndTurn,
+        usage: Usage::default(),
+        model: "scripted".into(),
+        fell_back: false,
+    }
+}
+
+/// A turn with another stop reason (refusal, max tokens).
+#[must_use]
+pub fn stopped(stop: StopReason) -> AssistantTurn {
+    AssistantTurn { stop, ..answer("") }
+}
+
+/// Plays the steps in order; after the last one, every turn is an error.
+pub struct ScriptedProvider {
+    steps: Arc<Mutex<VecDeque<Step>>>,
+    structured: Arc<Mutex<VecDeque<Value>>>,
+    /// The setups sessions were started with (system prompt, task, tools).
+    pub setups: Arc<Mutex<Vec<SessionSetup>>>,
+}
+
+impl ScriptedProvider {
+    #[must_use]
+    pub fn new(steps: Vec<Step>) -> Self {
+        Self {
+            steps: Arc::new(Mutex::new(steps.into())),
+            structured: Arc::new(Mutex::new(VecDeque::new())),
+            setups: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Answers for `structured` requests (the judge), in order.
+    #[must_use]
+    pub fn with_structured(self, answers: Vec<Value>) -> Self {
+        if let Ok(mut q) = self.structured.lock() {
+            q.extend(answers);
+        }
+        self
+    }
+}
+
+/// Builds a step from a closure.
+pub fn step(f: impl FnMut(&View<'_>) -> AssistantTurn + Send + 'static) -> Step {
+    Box::new(f)
+}
+
+/// A step that ignores what it sees.
+pub fn fixed(turn: AssistantTurn) -> Step {
+    Box::new(move |_| turn.clone())
+}
+
+#[async_trait]
+impl LlmProvider for ScriptedProvider {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn start(&self, setup: SessionSetup) -> Result<Box<dyn LlmSession>, LlmError> {
+        let task = setup.task.clone();
+        if let Ok(mut s) = self.setups.lock() {
+            s.push(setup);
+        }
+        Ok(Box::new(ScriptedSession {
+            steps: Arc::clone(&self.steps),
+            task,
+            turn: 0,
+            results: Vec::new(),
+            notes: Vec::new(),
+            log: vec![],
+        }))
+    }
+
+    async fn structured(&self, _request: StructuredRequest) -> Result<(Value, Usage), LlmError> {
+        let next = self.structured.lock().ok().and_then(|mut q| q.pop_front());
+        next.map(|v| (v, Usage::default()))
+            .ok_or_else(|| LlmError::Api("the script has no structured answer left".into()))
+    }
+}
+
+struct ScriptedSession {
+    steps: Arc<Mutex<VecDeque<Step>>>,
+    task: String,
+    turn: usize,
+    results: Vec<ToolOutcome>,
+    notes: Vec<String>,
+    log: Vec<Value>,
+}
+
+#[async_trait]
+impl LlmSession for ScriptedSession {
+    async fn next_turn(&mut self) -> Result<AssistantTurn, LlmError> {
+        let step = self.steps.lock().ok().and_then(|mut q| q.pop_front());
+        let Some(mut step) = step else {
+            return Err(LlmError::Api(format!(
+                "the script has no turn {}",
+                self.turn + 1
+            )));
+        };
+        let view = View {
+            turn: self.turn,
+            task: &self.task,
+            results: &self.results,
+            notes: &self.notes,
+        };
+        let turn = step(&view);
+        self.turn += 1;
+        self.results.clear();
+        self.notes.clear();
+        self.log.push(json!({ "role": "assistant", "turn": turn }));
+        Ok(turn)
+    }
+
+    fn push_tool_results(&mut self, outcomes: &[ToolOutcome]) {
+        self.results.extend_from_slice(outcomes);
+        self.log
+            .push(json!({ "role": "tool_results", "results": outcomes }));
+    }
+
+    fn push_system(&mut self, text: &str) {
+        self.notes.push(text.to_owned());
+        self.log.push(json!({ "role": "system", "content": text }));
+    }
+
+    fn push_user(&mut self, text: &str) {
+        self.notes.push(text.to_owned());
+        self.log.push(json!({ "role": "user", "content": text }));
+    }
+
+    fn transcript(&self) -> Value {
+        json!({ "task": self.task, "messages": self.log })
+    }
+}

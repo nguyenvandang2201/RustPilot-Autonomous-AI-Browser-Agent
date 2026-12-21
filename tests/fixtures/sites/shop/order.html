@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Đặt hàng thành công – Thời Trang Xanh</title>
+<script src="data.js"></script>
+</head>
+<body style="font-family: sans-serif; padding: 24px">
+<header><a id="cart-link" href="cart.html">Giỏ hàng</a> · <a href="index.html">Tiếp tục mua sắm</a></header>
+<h1>Cảm ơn bạn!</h1>
+<p id="result" role="status"></p>
+<script>
+var o = JSON.parse(sessionStorage.getItem("order") || "null");
+document.getElementById("result").textContent = o
+  ? "Đơn hàng " + o.code + " của " + o.name + " đã được ghi nhận. Tổng tiền: " + vnd(o.total) + "."
+  : "Không có đơn hàng nào.";
+header();
+</script>
+</body>
+</html>

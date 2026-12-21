@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Bếp Nhà Mây – Máy xay sinh tố MX-200</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  main { padding: 24px; max-width: 760px; }
+  .backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; z-index: 10; }
+  .dialog { background: #fff; padding: 20px; border-radius: 8px; min-width: 320px; }
+  #cookies { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 20; display: flex; align-items: flex-end; }
+  #cookies > div { background: #222; color: #fff; padding: 16px 24px; width: 100%; }
+  [role=tabpanel] { border: 1px solid #ccc; padding: 12px; }
+  .faq-a { padding: 4px 12px; }
+  li button { margin-left: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Máy xay sinh tố MX-200</h1>
+  <p>Giá: 1.290.000 ₫</p>
+  <button id="deal">Xem ưu đãi</button>
+
+  <h2>Thông tin sản phẩm</h2>
+  <div role="tablist" aria-label="Thông tin sản phẩm">
+    <button role="tab" id="t1" aria-selected="true" aria-controls="p1">Mô tả</button>
+    <button role="tab" id="t2" aria-selected="false" aria-controls="p2">Thông số</button>
+    <button role="tab" id="t3" aria-selected="false" aria-controls="p3">Đánh giá</button>
+  </div>
+  <div role="tabpanel" id="p1" aria-labelledby="t1"><p>Máy xay đa năng cho sinh tố, nước ép và đồ ăn dặm.</p></div>
+  <div role="tabpanel" id="p2" aria-labelledby="t2" hidden><p>Công suất: 600 W</p><p>Dung tích cối: 1,5 lít</p><p>Trọng lượng: 1,2 kg</p><p>Bảo hành: 24 tháng</p></div>
+  <div role="tabpanel" id="p3" aria-labelledby="t3" hidden><p>4,6/5 từ 213 đánh giá.</p></div>
+
+  <h2>Câu hỏi thường gặp</h2>
+  <div id="faq">
+    <h3><button aria-expanded="false" aria-controls="a1">Thời gian giao hàng là bao lâu?</button></h3>
+    <div class="faq-a" id="a1" hidden>Từ 2 đến 4 ngày làm việc trong nội thành, 5 đến 7 ngày với các tỉnh khác.</div>
+    <h3><button aria-expanded="false" aria-controls="a2">Chính sách đổi trả thế nào?</button></h3>
+    <div class="faq-a" id="a2" hidden>Đổi trả miễn phí trong 30 ngày nếu sản phẩm còn nguyên hộp.</div>
+  </div>
+
+  <h2>Ghi chú của tôi</h2>
+  <ul id="notes"></ul>
+
+  <h2>Bản tin</h2>
+  <p id="newsletter-status" role="status">Bạn chưa đăng ký nhận tin.</p>
+</main>
+
+<div id="cookies" role="dialog" aria-label="Cookie" aria-modal="true">
+  <div>
+    Trang web dùng cookie để cải thiện trải nghiệm.
+    <button id="accept">Chấp nhận</button> <button id="reject">Từ chối</button>
+  </div>
+</div>
+
+<script>
+var cookieBox = document.getElementById("cookies");
+function closeCookies() { cookieBox.remove(); setTimeout(showNewsletter, 1200); }
+document.getElementById("accept").onclick = closeCookies;
+document.getElementById("reject").onclick = closeCookies;
+
+function modal(title, html, onReady) {
+  var b = document.createElement("div");
+  b.className = "backdrop";
+  b.innerHTML = '<div class="dialog" role="dialog" aria-modal="true" aria-label="' + title + '"><h2>' + title +
+    '</h2>' + html + '<p><button class="close" aria-label="Đóng">×</button></p></div>';
+  document.body.appendChild(b);
+  b.querySelector(".close").onclick = function () { b.remove(); };
+  if (onReady) onReady(b);
+  return b;
+}
+document.getElementById("deal").onclick = function () {
+  modal("Ưu đãi hôm nay", "<p>Mã ưu đãi của bạn: <strong>UUDAI-77</strong> (giảm 150.000 ₫).</p>");
+};
+function showNewsletter() {
+  modal("Nhận tin khuyến mãi", '<form><label>Email <input type="email" id="nl-email"></label> <button id="nl-ok" type="submit">Đăng ký nhận tin</button></form><p id="nl-err" role="alert"></p>', function (b) {
+    b.querySelector("form").onsubmit = function (e) {
+      e.preventDefault();
+      var v = document.getElementById("nl-email").value.trim();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) { document.getElementById("nl-err").textContent = "Email không hợp lệ."; return; }
+      document.getElementById("newsletter-status").textContent = "Đã đăng ký nhận tin cho " + v + ".";
+      b.remove();
+    };
+  });
+}
+
+Array.prototype.forEach.call(document.querySelectorAll("[role=tab]"), function (t) {
+  t.onclick = function () {
+    Array.prototype.forEach.call(document.querySelectorAll("[role=tab]"), function (o) {
+      var on = o === t;
+      o.setAttribute("aria-selected", String(on));
+      document.getElementById(o.getAttribute("aria-controls")).hidden = !on;
+    });
+  };
+});
+Array.prototype.forEach.call(document.querySelectorAll("#faq button"), function (q) {
+  q.onclick = function () {
+    var open = q.getAttribute("aria-expanded") !== "true";
+    q.setAttribute("aria-expanded", String(open));
+    document.getElementById(q.getAttribute("aria-controls")).hidden = !open;
+  };
+});
+
+var NOTES = ["Mua sữa", "Gọi thợ sửa điều hoà", "Đặt bàn sinh nhật mẹ"];
+function renderNotes() {
+  document.getElementById("notes").innerHTML = NOTES.map(function (n, i) {
+    return "<li>" + n + ' <button data-i="' + i + '" aria-label="Xoá ghi chú ' + n + '">Xoá</button></li>';
+  }).join("");
+  Array.prototype.forEach.call(document.querySelectorAll("#notes button"), function (b) {
+    b.onclick = function () { NOTES.splice(Number(b.dataset.i), 1); renderNotes(); };
+  });
+}
+renderNotes();
+</script>
+</body>
+</html>

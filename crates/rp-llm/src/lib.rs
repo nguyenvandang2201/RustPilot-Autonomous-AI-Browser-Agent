@@ -1,4 +1,18 @@
-//! LLM providers: Claude via the official anthropic SDK, OpenAI-compatible endpoints, record/replay.
-//!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 1 (task T6);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! LLM providers: Claude via the official `anthropic` SDK, OpenAI-compatible endpoints,
+//! and record/replay of runs.
+
+pub mod claude;
+pub mod config;
+pub mod openai;
+pub mod replay;
+pub mod tools;
+pub mod types;
+
+pub use claude::ClaudeProvider;
+pub use config::{LlmConfig, Profile, ProviderKind};
+pub use openai::OpenAiProvider;
+pub use replay::{RecordingProvider, ReplayProvider};
+pub use types::{
+    AssistantTurn, CustomTool, LlmError, LlmProvider, LlmSession, ModelSettings, Pricing,
+    SessionSetup, StopReason, StructuredRequest, Usage,
+};
