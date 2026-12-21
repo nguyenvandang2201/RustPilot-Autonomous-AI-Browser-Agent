@@ -402,7 +402,7 @@ ProposedAction ──► PolicyEngine::evaluate(action, ctx)
 | Ngôn ngữ / toolchain | Rust stable ≥ 1.94.1, edition 2024 | SDK `anthropic` yêu cầu Rust ≥ 1.94.1 | — |
 | Async runtime | `tokio` (multi-thread) | Chuẩn de facto, hệ sinh thái lớn nhất | — |
 | Trình duyệt | Chrome for Testing / `chrome-headless-shell` (ghim phiên bản) | Tái lập được, CDP đầy đủ | Firefox qua WebDriver BiDi (sau v1.0) |
-| CDP client | `chromiumoxide` API qua crate **`chromey`** | Fork (trước là `spider_chrome`) cập nhật CDP thường xuyên, tối ưu đồng thời cao; tên thư viện vẫn là `chromiumoxide`, nên đổi giữa fork và upstream không phải sửa `use` | Upstream `chromiumoxide`; CDP thô qua `tokio-tungstenite`; `headless_chrome` (đồng bộ); `fantoccini` (WebDriver, thiếu AX tree) |
+| CDP client | `chromiumoxide` API qua crate **`chromey`** | Fork (trước là `spider_chrome`) cập nhật CDP thường xuyên, tối ưu đồng thời cao. Từ bản 3.0, thư viện mang tên `chromey` (`use chromey::...`), nên mọi `use` phải gói gọn trong `rp-browser` (xem ADR-001) | Upstream `chromiumoxide`; CDP thô qua `tokio-tungstenite`; `headless_chrome` (đồng bộ); `fantoccini` (WebDriver, thiếu AX tree) |
 | LLM — Claude | **SDK `anthropic`** chính thức (beta, async), feature `schemars` | Kiểu dữ liệu chính thức, retry, mock để test, structured outputs, prompt caching | — |
 | LLM — model khác | Adapter OpenAI-compatible tự viết (`reqwest` + `serde`) | Phủ vLLM, Ollama, llama.cpp server, gateway; không cần Python | `async-openai`, `genai`, `rig` |
 | JSON Schema | `schemars` | Sinh schema tool từ struct Rust | — |

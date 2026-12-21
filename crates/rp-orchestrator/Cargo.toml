@@ -1,0 +1,13 @@
+[package]
+name = "rp-orchestrator"
+description = "Task supervisor, queue, scheduler and multi-agent coordination."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+[toolchain]
+# The official `anthropic` SDK requires Rust 1.94.1 or later.
+# Pinned so local builds and CI use the same compiler; bump deliberately.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
