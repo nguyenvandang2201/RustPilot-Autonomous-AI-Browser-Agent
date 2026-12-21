@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Danh sách nhân viên – Công ty Sao Mai</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; }
+  table { border-collapse: collapse; min-width: 720px; }
+  th, td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
+  th button { background: none; border: 0; font: inherit; font-weight: bold; cursor: pointer; }
+  td.num { text-align: right; }
+</style>
+</head>
+<body>
+<h1>Danh sách nhân viên</h1>
+<p><a href="report.html">Báo cáo doanh thu theo vùng</a></p>
+<p>
+  <label>Phòng ban
+    <select id="dept">
+      <option value="">Tất cả</option>
+      <option>Kỹ thuật</option><option>Kinh doanh</option><option>Nhân sự</option><option>Kế toán</option>
+    </select>
+  </label>
+  <label>Lọc theo tên <input id="name" type="search"></label>
+</p>
+<p id="count" role="status"></p>
+<table>
+  <thead>
+    <tr>
+      <th><button data-key="id">STT</button></th>
+      <th><button data-key="name">Họ tên</button></th>
+      <th><button data-key="dept">Phòng ban</button></th>
+      <th><button data-key="salary">Lương tháng (₫)</button></th>
+      <th><button data-key="start">Ngày vào làm</button></th>
+    </tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+<nav aria-label="Phân trang"><button id="prev">« Trước</button> <span id="page"></span> <button id="next">Sau »</button></nav>
+<script>
+var STAFF = [
+  [1, "Nguyễn Văn An", "Kỹ thuật", 32, "2019-03-01"], [2, "Trần Thị Bình", "Kinh doanh", 25, "2020-07-15"],
+  [3, "Lê Hoàng Cường", "Kỹ thuật", 41, "2016-01-10"], [4, "Phạm Thu Dung", "Nhân sự", 22, "2021-09-01"],
+  [5, "Hoàng Minh Đức", "Kế toán", 27, "2018-05-20"], [6, "Vũ Thị Hạnh", "Kinh doanh", 30, "2017-11-03"],
+  [7, "Đặng Quốc Huy", "Kỹ thuật", 38, "2015-04-12"], [8, "Bùi Ngọc Lan", "Kế toán", 24, "2022-02-14"],
+  [9, "Đỗ Văn Long", "Kinh doanh", 35, "2014-08-25"], [10, "Hồ Thị Mai", "Nhân sự", 26, "2019-12-01"],
+  [11, "Ngô Đình Nam", "Kỹ thuật", 29, "2021-03-08"], [12, "Dương Thị Oanh", "Kế toán", 31, "2016-06-30"],
+  [13, "Lý Văn Phúc", "Kinh doanh", 23, "2023-01-09"], [14, "Mai Thanh Quang", "Kỹ thuật", 45, "2013-10-21"],
+  [15, "Phan Thị Quỳnh", "Nhân sự", 28, "2018-03-19"], [16, "Trịnh Văn Sơn", "Kế toán", 33, "2015-09-07"],
+  [17, "Tạ Thị Thảo", "Kinh doanh", 27, "2020-10-26"], [18, "Lâm Văn Thắng", "Kỹ thuật", 36, "2017-07-17"],
+  [19, "Châu Thị Uyên", "Nhân sự", 21, "2024-04-01"], [20, "Kiều Văn Vinh", "Kinh doanh", 40, "2012-05-14"],
+  [21, "Tô Thị Xuân", "Kế toán", 26, "2022-08-08"], [22, "Hà Văn Yên", "Kỹ thuật", 27, "2023-06-12"],
+  [23, "La Thị Ánh", "Kinh doanh", 29, "2019-02-28"], [24, "Khúc Văn Bảo", "Nhân sự", 34, "2014-11-11"],
+  [25, "Âu Thị Cúc", "Kế toán", 37, "2011-12-05"]
+].map(function (r) { return { id: r[0], name: r[1], dept: r[2], salary: r[3] * 1000000, start: r[4] }; });
+var PER_PAGE = 10, page = 1, sortKey = "id", asc = true;
+function money(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, "."); }
+function vnDate(iso) { var p = iso.split("-"); return p[2] + "/" + p[1] + "/" + p[0]; }
+function fold(s) { return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D").toLowerCase(); }
+function rows() {
+  var dept = document.getElementById("dept").value;
+  var q = fold(document.getElementById("name").value.trim());
+  var list = STAFF.filter(function (s) { return (!dept || s.dept === dept) && (!q || fold(s.name).indexOf(q) >= 0); });
+  list.sort(function (a, b) {
+    var x = a[sortKey], y = b[sortKey];
+    var c = typeof x === "number" ? x - y : String(x).localeCompare(String(y), "vi");
+    return asc ? c : -c;
+  });
+  return list;
+}
+function render() {
+  var list = rows();
+  var pages = Math.max(1, Math.ceil(list.length / PER_PAGE));
+  page = Math.min(page, pages);
+  document.getElementById("count").textContent = list.length + " nhân viên";
+  document.getElementById("rows").innerHTML = list.slice((page - 1) * PER_PAGE, page * PER_PAGE).map(function (s) {
+    return "<tr><td>" + s.id + "</td><td>" + s.name + "</td><td>" + s.dept + '</td><td class="num">' + money(s.salary) + "</td><td>" + vnDate(s.start) + "</td></tr>";
+  }).join("");
+  document.getElementById("page").textContent = "Trang " + page + "/" + pages;
+  document.getElementById("prev").disabled = page <= 1;
+  document.getElementById("next").disabled = page >= pages;
+  Array.prototype.forEach.call(document.querySelectorAll("th button"), function (b) {
+    var k = b.dataset.key;
+    b.parentElement.setAttribute("aria-sort", k === sortKey ? (asc ? "ascending" : "descending") : "none");
+  });
+}
+Array.prototype.forEach.call(document.querySelectorAll("th button"), function (b) {
+  b.onclick = function () { var k = b.dataset.key; asc = k === sortKey ? !asc : true; sortKey = k; page = 1; render(); };
+});
+document.getElementById("dept").onchange = function () { page = 1; render(); };
+document.getElementById("name").oninput = function () { page = 1; render(); };
+document.getElementById("prev").onclick = function () { page--; render(); };
+document.getElementById("next").onclick = function () { page++; render(); };
+render();
+</script>
+</body>
+</html>

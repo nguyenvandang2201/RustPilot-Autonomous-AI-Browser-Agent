@@ -1,4 +1,21 @@
-//! Chrome DevTools Protocol driver and the browser-action executor.
+//! Chrome driver and executor for the browser toolset (CDP through `chromey`, ADR-001).
 //!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 1 (task T8);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! - [`Browser`] launches Chrome with a throwaway profile.
+//! - [`Session`] is one isolated `BrowserContext` with its tabs. It runs the members of
+//!   `browser_toolset_20260801`: perception (`read_page`, `find`), input with actionability
+//!   checks, auto-wait, tabs, dialogs, downloads and the policy gate.
+//!
+//! Every `use chromey::...` stays inside this crate.
+
+mod capture;
+mod error;
+mod input;
+mod js;
+mod launch;
+mod session;
+mod tab;
+mod wait;
+
+pub use error::BrowserError;
+pub use launch::{Browser, ChromeConfig, find_chrome};
+pub use session::{ApprovalNote, BatchReport, Session, SessionOptions};

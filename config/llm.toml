@@ -1,0 +1,60 @@
+# Model profiles for RustPilot. Choose one with `rustpilot run --model-profile <name>`.
+#
+# Credentials are never written here. Claude reads `ant auth login` or ANTHROPIC_API_KEY;
+# an OpenAI-compatible profile names the environment variable that holds its key.
+
+default_profile = "claude"
+
+[profiles.claude]
+provider = "anthropic"
+
+[profiles.claude.actor]
+model = "claude-opus-5-5"
+effort = "medium"
+max_tokens = 32000
+
+[profiles.claude.judge]
+model = "claude-opus-5-5"
+effort = "high"
+max_tokens = 8000
+
+# A local model behind an OpenAI-compatible server (Ollama, vLLM, LM Studio).
+[profiles.local]
+provider = "openai"
+base_url = "http://localhost:11434/v1"
+# api_key_env = "OPENAI_API_KEY"
+vision = false
+
+[profiles.local.actor]
+model = "qwen3:32b"
+max_tokens = 8192
+
+[profiles.local.judge]
+model = "qwen3:32b"
+max_tokens = 2048
+
+# USD per million tokens. A model id matches the longest key it starts with.
+# cache_write is the 5-minute cache write (1.25 x input).
+[pricing."claude-opus-5-5"]
+input = 4.0
+output = 20.0
+cache_read = 0.2
+cache_write = 5.0
+
+[pricing."claude-opus-4-8"]
+input = 5.0
+output = 25.0
+cache_read = 0.5
+cache_write = 6.25
+
+[pricing."claude-sonnet-5-5"]
+input = 2.0
+output = 10.0
+cache_read = 0.1
+cache_write = 2.5
+
+[pricing."claude-haiku-5-5"]
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125

@@ -1,0 +1,13 @@
+---
+source: crates/rp-perception/tests/perception.rs
+expression: interactive
+---
+link "Trang chủ" [ref_2]
+link "Giỏ hàng (0)" [ref_3]
+searchbox "Tìm kiếm sản phẩm" [ref_5] value="" focused
+button "Tìm" [ref_6]
+button "Thêm vào giỏ" [ref_9]
+checkbox "Nhận khuyến mãi" [ref_10] unchecked
+textbox "Mật khẩu" [ref_11] value="••••"
+clickable "Xem chi tiết" [ref_13]
+(1 more interactive elements are outside the viewport: scroll, or use read_page with filter "all".)

@@ -1,4 +1,24 @@
-//! Turns raw DOM/accessibility snapshots into the compact page state the agent reads; pure code, no I/O.
+//! Turns raw accessibility + DOM snapshots into the page text the agent reads.
 //!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 1 (task T4);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! Pure code: no I/O, no tokio, no CDP types. `rp-browser` converts CDP responses into a
+//! [`RawSnapshot`]; this crate filters what is rendered and visible, assigns stable element
+//! references and serializes them in the `read_page` format of the browser toolset:
+//!
+//! ```text
+//! link "Trang chủ" [ref_1]
+//! searchbox "Tìm kiếm sản phẩm" [ref_2] value=""
+//! button "Tìm" [ref_3]
+//! ```
+
+pub mod find;
+pub mod normalize;
+pub mod raw;
+pub mod refs;
+pub mod serialize;
+pub mod tree;
+
+pub use find::find;
+pub use raw::{RawAxNode, RawDomNode, RawSnapshot, Rect, Viewport};
+pub use refs::RefRegistry;
+pub use serialize::{MAX_OUTPUT_CHARS, ReadOptions, read_page};
+pub use tree::{Element, PageTree};

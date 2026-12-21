@@ -8,7 +8,7 @@
 
 | Tiêu chí | Kết quả | Bằng chứng / còn thiếu |
 |---|---|---|
-| CI xanh trên nhánh chính; build sạch trên Linux và Windows | **Chưa xác nhận trên CI**, đạt khi chạy local | Workflow `.github/workflows/ci.yml` chưa chạy lần nào vì nhánh chưa push. Xem chi tiết bên dưới bảng. |
+| CI xanh trên nhánh chính; build sạch trên Linux và Windows | **Đạt** | PR #1: cả 6 job CI xanh (fmt + clippy, test Ubuntu, test Windows/MSVC, browser tests với Chrome for Testing, cargo deny, cargo audit). Chi tiết bên dưới bảng. |
 | Spike chạy được cả 6 năng lực CDP trên ≥ 8/10 site | **Đạt một phần** | Chi tiết bên dưới bảng. |
 | Spike LLM hoàn thành một vòng tool call đúng định dạng (API không trả 400) | **Đạt với mock; chưa chạy với API thật** | Spike chạy 4 lượt có streaming qua SDK `anthropic` 0.3.0. Mọi request body khớp hợp đồng của `browser_toolset_20260801` (ADR-002). Phần "API không trả 400" cần credential: chủ repo chạy `ant auth login` rồi `cargo run -p spike-llm -- --live`. |
 | Báo cáo baseline: capture AX/DOM (p50/p95), số node, token ước tính | **Đạt** | Mục 3 của báo cáo này. |
@@ -20,7 +20,7 @@
 - **Windows:**
   - clippy `-D warnings` cho target `x86_64-pc-windows-gnu` sạch;
   - binary cross-build chạy trực tiếp trên Windows 11: 13 test qua, `rustpilot doctor` tự tìm thấy Chrome, spike CDP qua 9/9 với Chrome 159.0.8154.108.
-- **Chưa kiểm:** build bằng toolchain MSVC (job `test (windows-latest)` của CI sẽ kiểm).
+- **CI (PR #1, đã merge):** job `test (windows-latest)` xác nhận build bằng MSVC; job `browser tests` chạy test cần Chrome trên runner GitHub.
 
 **Chi tiết: spike CDP.** Có 9 kiểm tra năng lực trên trang test cục bộ, tất cả đạt trên cả Linux và Windows. Trên site thật, đo được 9/10 site; BBC trả `ERR_CONNECTION_REFUSED` từ mạng thử nghiệm.
 
@@ -124,7 +124,7 @@ Mỗi phần tử AX có role tương tác (button, link, textbox, …) và khô
 
 ## 6. Việc chủ repo cần làm
 
-1. Push nhánh `phase-0`, mở PR và xem CI. Cần đặc biệt để ý hai job: `test (windows-latest)` (MSVC) và `browser tests` (Chrome for Testing trên runner).
+1. ~~Push nhánh `phase-0`, mở PR và xem CI.~~ Xong: PR #1 xanh và đã merge.
 2. Chạy spike LLM với API thật: `ant auth login` rồi `cargo run -p spike-llm -- --live`. Đánh dấu tiêu chí 3 là đạt nếu không có lỗi 400.
 3. Duyệt hoặc góp ý 5 ADR rồi đổi trạng thái thành "Đã duyệt".
 4. Chọn giấy phép cho dự án (ví dụ MIT OR Apache-2.0), thêm `license` vào `[workspace.package]` và bỏ miễn trừ trong `deny.toml`.

@@ -1,8 +1,9 @@
-//! RustPilot command-line interface.
-//!
-//! Phase 0 ships only `rustpilot doctor`; `run` arrives in Phase 1 and `serve` in Phase 2.
+//! RustPilot command-line interface: `run`, `eval` and `doctor`.
 
+mod console;
 mod doctor;
+mod eval;
+mod run;
 
 use std::process::ExitCode;
 
@@ -17,13 +18,50 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run one task in a fresh browser.
+    Run(run::RunArgs),
+    /// Run a task suite and report the success rate.
+    Eval(eval::EvalArgs),
     /// Check that this machine can run RustPilot (browser, writable folders, credentials).
     Doctor(doctor::DoctorArgs),
 }
 
 fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let cli = Cli::parse();
-    match cli.command {
-        Command::Doctor(args) => doctor::run(&args),
+    let command = match cli.command {
+        Command::Doctor(args) => return doctor::run(&args),
+        other => other,
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        match command {
+            Command::Run(args) => run::run(args).await,
+            Command::Eval(args) => eval::eval(args).await,
+            Command::Doctor(_) => Ok(true),
+        }
+    });
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(2),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
     }
 }

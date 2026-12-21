@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Giỏ hàng – Thời Trang Xanh</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  header { display: flex; justify-content: space-between; padding: 12px 24px; background: #0a7; color: #fff; }
+  header a { color: #fff; }
+  main { padding: 24px; max-width: 800px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid #ddd; padding: 6px; text-align: left; }
+  #err { color: #c00; }
+</style>
+<script src="data.js"></script>
+</head>
+<body>
+<header>
+  <strong>Thời Trang Xanh</strong>
+  <nav><a href="index.html">Sản phẩm</a> · <a id="cart-link" href="cart.html">Giỏ hàng</a></nav>
+</header>
+<main>
+  <h1>Giỏ hàng</h1>
+  <div id="items"></div>
+  <section id="coupon">
+    <label>Mã giảm giá <input id="code"></label> <button id="apply">Áp dụng</button>
+    <span id="coupon-msg" role="status"></span>
+  </section>
+  <p>Tạm tính: <span id="subtotal"></span></p>
+  <p id="discount-row" hidden>Giảm giá: <span id="discount"></span></p>
+  <p><strong>Tổng cộng: <span id="total"></span></strong></p>
+
+  <h2>Thông tin giao hàng</h2>
+  <form id="checkout">
+    <p><label>Họ tên <input id="cname" autocomplete="name"></label></p>
+    <p><label>Số điện thoại <input id="phone" type="tel"></label></p>
+    <p><label>Địa chỉ <input id="addr" size="40"></label></p>
+    <button type="submit">Đặt hàng</button>
+  </form>
+  <p id="err" role="alert"></p>
+</main>
+<script>
+var COUPONS = { GIAM10: 0.10, FREESHIP: 0 };
+var applied = sessionStorage.getItem("coupon") || "";
+function totals() {
+  var sub = cart().reduce(function (s, i) { return s + product(i.id).price * i.qty; }, 0);
+  var off = applied ? Math.round(sub * COUPONS[applied]) : 0;
+  return { sub: sub, off: off, total: sub - off };
+}
+function render() {
+  var items = cart();
+  var box = document.getElementById("items");
+  if (!items.length) {
+    box.innerHTML = "<p>Giỏ hàng trống.</p>";
+  } else {
+    box.innerHTML = "<table><thead><tr><th>Sản phẩm</th><th>Size</th><th>Số lượng</th><th>Đơn giá</th><th>Thành tiền</th><th></th></tr></thead><tbody>" +
+      items.map(function (i, n) {
+        var p = product(i.id);
+        return "<tr><td>" + p.name + "</td><td>" + (i.size || "–") + "</td><td>" + i.qty + "</td><td>" + vnd(p.price) +
+          "</td><td>" + vnd(p.price * i.qty) + '</td><td><button data-n="' + n + '" class="rm">Bỏ khỏi giỏ</button></td></tr>';
+      }).join("") + "</tbody></table>";
+  }
+  var t = totals();
+  document.getElementById("subtotal").textContent = vnd(t.sub);
+  document.getElementById("discount-row").hidden = !t.off;
+  document.getElementById("discount").textContent = "−" + vnd(t.off) + " (" + applied + ")";
+  document.getElementById("total").textContent = vnd(t.total);
+  Array.prototype.forEach.call(document.querySelectorAll(".rm"), function (b) {
+    b.onclick = function () { var it = cart(); it.splice(Number(b.dataset.n), 1); saveCart(it); render(); header(); };
+  });
+}
+document.getElementById("apply").onclick = function () {
+  var code = document.getElementById("code").value.trim().toUpperCase();
+  var msg = document.getElementById("coupon-msg");
+  if (code in COUPONS && COUPONS[code] > 0) {
+    applied = code; sessionStorage.setItem("coupon", code);
+    msg.textContent = "Đã áp dụng mã " + code + ".";
+  } else {
+    msg.textContent = "Mã không hợp lệ.";
+  }
+  render();
+};
+document.getElementById("checkout").addEventListener("submit", function (e) {
+  e.preventDefault();
+  var err = document.getElementById("err");
+  var name = document.getElementById("cname").value.trim();
+  var phone = document.getElementById("phone").value.replace(/\s/g, "");
+  var addr = document.getElementById("addr").value.trim();
+  if (!cart().length) { err.textContent = "Giỏ hàng trống."; return; }
+  if (!name || !addr) { err.textContent = "Vui lòng nhập họ tên và địa chỉ."; return; }
+  if (!/^0\d{9}$/.test(phone)) { err.textContent = "Số điện thoại phải có 10 chữ số và bắt đầu bằng 0."; return; }
+  var t = totals();
+  var code = "DH-" + (10000 + Math.round(t.total / 1000));
+  sessionStorage.setItem("order", JSON.stringify({ code: code, name: name, total: t.total }));
+  saveCart([]); sessionStorage.removeItem("coupon");
+  location.href = "order.html";
+});
+render();
+header();
+</script>
+</body>
+</html>

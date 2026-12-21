@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Phiếu góp ý – Cổng thông tin công dân</title>
+<style> label { display: block; margin-top: 10px; } #err { color: #c00; } </style>
+</head>
+<body style="font-family: sans-serif; margin: 24px; max-width: 720px">
+<p><a href="index.html">← Trang chủ</a></p>
+<h1>Phiếu góp ý</h1>
+<form id="f">
+  <label>Họ và tên <input id="ten"></label>
+  <label>Phường/Xã
+    <select id="phuong">
+      <option value="">-- Chọn --</option>
+      <option>Phường Bến Nghé</option>
+      <option>Phường Bến Thành</option>
+      <option>Phường Đa Kao</option>
+      <option>Xã Bình Hưng</option>
+    </select>
+  </label>
+  <label>Lĩnh vực
+    <span><input type="radio" name="linhvuc" id="lv1" value="Giao thông"><label for="lv1" style="display:inline">Giao thông</label></span>
+    <span><input type="radio" name="linhvuc" id="lv2" value="Môi trường"><label for="lv2" style="display:inline">Môi trường</label></span>
+    <span><input type="radio" name="linhvuc" id="lv3" value="Khác"><label for="lv3" style="display:inline">Khác</label></span>
+  </label>
+  <label>Nội dung góp ý <textarea id="noidung" rows="4" cols="60"></textarea></label>
+  <p><button type="submit">Nộp phiếu</button></p>
+</form>
+<p id="err" role="alert"></p>
+<div id="result" role="status"></div>
+<script>
+document.getElementById("f").addEventListener("submit", function (e) {
+  e.preventDefault();
+  var ten = document.getElementById("ten").value.trim();
+  var phuong = document.getElementById("phuong").value;
+  var lv = document.querySelector("input[name=linhvuc]:checked");
+  var nd = document.getElementById("noidung").value.trim();
+  var err = document.getElementById("err");
+  err.textContent = "";
+  if (!ten || !phuong || !lv || nd.length < 10) {
+    err.textContent = "Vui lòng nhập họ tên, chọn phường/xã và lĩnh vực, và viết nội dung ít nhất 10 ký tự.";
+    return;
+  }
+  document.getElementById("f").hidden = true;
+  document.getElementById("result").innerHTML = "<h2>Đã nhận phiếu góp ý</h2><p>Số phiếu: <strong>GY-2025-0042</strong></p><p>Người góp ý: " +
+    ten + " (" + phuong + ")</p><p>Lĩnh vực: " + lv.value + "</p><p>Nội dung: " + nd.replace(/</g, "&lt;") + "</p>";
+});
+</script>
+</body>
+</html>

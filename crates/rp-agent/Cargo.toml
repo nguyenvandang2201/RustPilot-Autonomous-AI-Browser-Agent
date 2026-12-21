@@ -8,6 +8,20 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+rp-browser.workspace = true
+rp-core.workspace = true
+rp-llm.workspace = true
+rp-policy.workspace = true
+async-trait.workspace = true
+minijinja.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rp-testkit.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

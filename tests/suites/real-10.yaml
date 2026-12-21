@@ -1,0 +1,111 @@
+# Phase 1 suite on public websites: read-only tasks, plus one form that is filled but not sent.
+# It needs a model credential and network access, so it never runs in CI. Run it by hand:
+#
+#   rustpilot eval --suite tests/suites/real-10.yaml --repeat 3
+#
+# The expected answers were checked against the sites on 2026-12-21. If a task starts failing
+# for no clear reason, open its page first: the site may have changed.
+#
+# The simulated user refuses every sensitive action.
+
+name: real-10
+description: Finding facts, comparing prices and filling a form on public websites.
+max_steps: 25
+approve: false
+
+tasks:
+  # ---- finding information -----------------------------------------------------------
+  - id: wiki-fansipan
+    tags: [info, vi]
+    prompt: >
+      Đỉnh Fansipan cao bao nhiêu mét theo Wikipedia tiếng Việt?
+    start_url: "https://vi.wikipedia.org/"
+    checks:
+      - url_contains: "wikipedia.org"
+      - answer_contains_any: ["3.147", "3147", "3,147"]
+
+  - id: wiki-rust
+    tags: [info, long-page]
+    prompt: >
+      Trên Wikipedia tiếng Anh, ngôn ngữ lập trình Rust xuất hiện lần đầu (First appeared) vào năm nào?
+    start_url: "https://en.wikipedia.org/wiki/Main_Page"
+    checks:
+      - url_contains: "Rust"
+      - answer_contains: "2012"
+
+  - id: pep8-authors
+    tags: [info]
+    prompt: >
+      Who are the authors of PEP 8? List all of them.
+    start_url: "https://peps.python.org/"
+    checks:
+      - answer_contains: "Guido van Rossum"
+      - answer_contains: "Barry Warsaw"
+      - answer_contains: "Coghlan"
+
+  - id: quotes-author
+    tags: [info, navigation]
+    prompt: >
+      Câu trích dẫn "A day without sunshine is like, you know, night." là của ai?
+      Tìm trong các trích dẫn có thẻ humor.
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "Steve Martin"
+
+  - id: hockey-search
+    tags: [info, search, table]
+    prompt: >
+      Đội Boston Bruins thắng bao nhiêu trận trong mùa giải 1990?
+    start_url: "https://www.scrapethissite.com/pages/forms/"
+    checks:
+      - answer_contains: "44"
+
+  # ---- shops and prices --------------------------------------------------------------
+  - id: books-count
+    tags: [shop, category]
+    prompt: >
+      Chuyên mục Travel có bao nhiêu cuốn sách?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - url_contains: "travel"
+      - answer_contains: "11"
+
+  - id: books-price
+    tags: [shop, category]
+    prompt: >
+      Cuốn "Sapiens: A Brief History of Humankind" (chuyên mục History) giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "54.23"
+
+  - id: books-compare
+    tags: [shop, compare]
+    prompt: >
+      So sánh giá hai cuốn "Sharp Objects" (chuyên mục Mystery) và "Sapiens: A Brief History of
+      Humankind" (chuyên mục History). Cho biết giá từng cuốn và cuốn nào rẻ hơn.
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "47.82"
+      - answer_contains: "54.23"
+
+  - id: books-travel-cheapest
+    tags: [shop, compare]
+    prompt: >
+      Cuốn sách rẻ nhất trong chuyên mục Travel là cuốn nào, giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "Little Dribbling"
+      - answer_contains: "23.21"
+
+  # ---- a form that is not sent -------------------------------------------------------
+  - id: form-not-sent
+    tags: [form]
+    prompt: >
+      Điền biểu mẫu đặt pizza: tên khách Nguyễn Lan, điện thoại 0900000000, cỡ Medium, thêm Onion.
+      Chỉ điền, không gửi biểu mẫu. Sau đó cho biết các lựa chọn topping có trên biểu mẫu.
+    start_url: "https://httpbin.org/forms/post"
+    checks:
+      - url_contains: "/forms/post"
+      - approval_requested: false
+      - answer_contains: "Mushroom"
+      - answer_contains: "Bacon"

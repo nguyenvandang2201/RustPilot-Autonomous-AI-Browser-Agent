@@ -1,4 +1,11 @@
-//! Test utilities: fixture web server, scripted LLM and task-suite loader.
+//! Test support: the fixture site server, a scripted language model and the task-suite loader.
 //!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 1 (task T2);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! Used as a dev-dependency by the other crates and by the CLI's `eval` command.
+
+pub mod fixtures;
+pub mod scripted;
+pub mod suite;
+
+pub use fixtures::{FixtureServer, fixtures_dir};
+pub use scripted::ScriptedProvider;
+pub use suite::{Check, Suite, SuiteTask};

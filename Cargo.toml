@@ -14,16 +14,40 @@ repository = "https://github.com/nguyenvandang2201/RustPilot-Autonomous-AI-Brows
 # Shared dependency versions. Cargo warns about unused entries, so add an entry
 # (internal crates included, e.g. `rp-core = { path = "crates/rp-core" }`)
 # in the same change that first uses it. Exact versions live in Cargo.lock.
+rp-agent = { path = "crates/rp-agent" }
+rp-browser = { path = "crates/rp-browser" }
+rp-core = { path = "crates/rp-core" }
+rp-llm = { path = "crates/rp-llm" }
+rp-perception = { path = "crates/rp-perception" }
+rp-policy = { path = "crates/rp-policy" }
+rp-testkit = { path = "crates/rp-testkit" }
+
 anthropic = "0.3"
 anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
 base64 = "0.23"
 chromey = "3"
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3"
+insta = { version = "1.49", features = ["json"] }
+minijinja = "3"
+proptest = "1.12"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "time", "sync"] }
-url = "2.5"
+serde_norway = "0.9"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "time", "sync", "fs", "io-std", "io-util", "net", "signal"] }
+toml = "1"
+tower-http = { version = "0.7", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+wiremock = "0.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
