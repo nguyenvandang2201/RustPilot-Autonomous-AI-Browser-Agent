@@ -221,6 +221,8 @@ impl Approver for UiApprover {
             ..view
         };
         let id = view.id.clone();
+        // The state first: whoever sees the approval also sees the task waiting for it.
+        self.set_state(TaskState::AwaitingApproval).await;
         let rx = self.approvals.add(self.task, view.clone(), screenshot);
         let notice = ServerMsg::Approval {
             task_id: self.task,
@@ -232,7 +234,6 @@ impl Approver for UiApprover {
         }
         // For the approvals inbox, which watches every task.
         self.hub.announce(&notice);
-        self.set_state(TaskState::AwaitingApproval).await;
         self.audit(
             "agent",
             "approval.requested",
