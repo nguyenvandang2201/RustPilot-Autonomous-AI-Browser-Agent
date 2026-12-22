@@ -1,9 +1,10 @@
-//! RustPilot command-line interface: `run`, `eval` and `doctor`.
+//! RustPilot command-line interface: `run`, `eval`, `serve` and `doctor`.
 
 mod console;
 mod doctor;
 mod eval;
 mod run;
+mod serve;
 
 use std::process::ExitCode;
 
@@ -22,6 +23,8 @@ enum Command {
     Run(run::RunArgs),
     /// Run a task suite and report the success rate.
     Eval(eval::EvalArgs),
+    /// Serve the web UI and its API (http://127.0.0.1:7878).
+    Serve(serve::ServeArgs),
     /// Check that this machine can run RustPilot (browser, writable folders, credentials).
     Doctor(doctor::DoctorArgs),
 }
@@ -53,6 +56,7 @@ fn main() -> ExitCode {
         match command {
             Command::Run(args) => run::run(args).await,
             Command::Eval(args) => eval::eval(args).await,
+            Command::Serve(args) => serve::serve(args).await,
             Command::Doctor(_) => Ok(true),
         }
     });

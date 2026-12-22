@@ -168,6 +168,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<bool> {
                 trace.clone(),
             ],
             trace: Some(trace.clone()),
+            control: None,
         };
         let result = tokio::select! {
             r = run_task_with_id(task_id, &spec, &mut session, &deps) => Some(r),

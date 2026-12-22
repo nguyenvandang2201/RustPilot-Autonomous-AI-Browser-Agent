@@ -1,0 +1,17 @@
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+
+# `trunk serve` (port 8080) sends the API and the socket to `rustpilot serve`; start that
+# with `--allow-origin http://127.0.0.1:8080` so it accepts changes from this origin.
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+
+[[proxy]]
+backend = "http://127.0.0.1:7878/api/"
+
+[[proxy]]
+backend = "ws://127.0.0.1:7878/ws"
+ws = true

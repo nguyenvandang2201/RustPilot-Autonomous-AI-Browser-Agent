@@ -11,10 +11,11 @@ use rp_core::{
 use rp_llm::{LlmProvider, LlmSession, ModelSettings, SessionSetup, StopReason, Usage, tools};
 use serde_json::{Value, json};
 
+use crate::control::{ControlState, TaskControl};
 use crate::executor::Executor;
 use crate::judge::{Evidence, Judge, Verdict};
 use crate::prompt;
-use crate::trace::{EventSink, TraceWriter};
+use crate::trace::{EventSink, Redactor, TraceWriter};
 
 /// How many times a judge rejection sends the agent back to work.
 const JUDGE_RETRIES: u32 = 2;
@@ -30,8 +31,11 @@ pub struct AgentDeps {
     pub judge: Arc<dyn Judge>,
     /// `None` disables the `ask_human` tool.
     pub human: Option<Arc<dyn Human>>,
+    /// Every event goes to these, with secrets already masked.
     pub sinks: Vec<Arc<dyn EventSink>>,
     pub trace: Option<Arc<TraceWriter>>,
+    /// Pause, resume and cancel from outside (the web UI); `None` for the CLI.
+    pub control: Option<Arc<TaskControl>>,
 }
 
 /// The result of a run.
@@ -52,6 +56,7 @@ struct Run<'a> {
     step: u32,
     recent: VecDeque<String>,
     observations: VecDeque<String>,
+    redactor: Redactor,
 }
 
 fn now_ms() -> u64 {
@@ -92,6 +97,7 @@ fn entered_value(call: &ToolCall) -> Option<String> {
 
 impl Run<'_> {
     fn emit(&mut self, event: TaskEvent) {
+        let event = self.redactor.scrub(event);
         self.seq += 1;
         let env = EventEnvelope {
             task_id: self.task_id,
@@ -155,9 +161,12 @@ impl Run<'_> {
                     .approvals
                     .iter()
                     .any(|a| a.reason.contains("(credentials)"))
-                    && let (Some(trace), Some(v)) = (&self.deps.trace, entered_value(call))
+                    && let Some(v) = entered_value(call)
                 {
-                    trace.add_secret(&v);
+                    self.redactor.add_secret(&v);
+                    if let Some(trace) = &self.deps.trace {
+                        trace.add_secret(&v);
+                    }
                 }
                 self.propose(call);
                 for a in &report.approvals {
@@ -279,6 +288,7 @@ pub async fn run_task_with_id(
         step: 0,
         recent: VecDeque::new(),
         observations: VecDeque::new(),
+        redactor: Redactor::default(),
     };
     run.emit(TaskEvent::TaskStarted { spec: spec.clone() });
     let started = Instant::now();
@@ -303,6 +313,14 @@ pub async fn run_task_with_id(
     }
 }
 
+/// Resolves when the task is cancelled; never without a control handle.
+async fn cancelled(control: Option<&TaskControl>) {
+    match control {
+        Some(c) => c.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn failed(reason: FailureKind) -> TaskStatus {
     TaskStatus::Failed { reason }
 }
@@ -311,7 +329,7 @@ async fn drive(
     run: &mut Run<'_>,
     spec: &TaskSpec,
     exec: &mut dyn Executor,
-    started: Instant,
+    mut started: Instant,
 ) -> (TaskStatus, Option<String>, Option<Box<dyn LlmSession>>) {
     let limits = &spec.limits;
 
@@ -378,6 +396,22 @@ async fn drive(
     let mut judge_retries = 0;
     let mut answer = None;
     while run.step < limits.max_steps {
+        if let Some(control) = run.deps.control.clone() {
+            let next = run.step + 1;
+            if control.state() == ControlState::Pause {
+                run.emit(TaskEvent::Paused { step: next });
+                let paused_at = Instant::now();
+                let state = control.wait_while_paused().await;
+                // Time spent paused does not count against the time budget.
+                started += paused_at.elapsed();
+                if state != ControlState::Cancel {
+                    run.emit(TaskEvent::Resumed { step: next });
+                }
+            }
+            if control.state() == ControlState::Cancel {
+                return (failed(FailureKind::Cancelled), answer, Some(session));
+            }
+        }
         let Some(left) = limits.max_duration.checked_sub(started.elapsed()) else {
             return (
                 failed(FailureKind::TimeBudgetExceeded),
@@ -389,7 +423,14 @@ async fn drive(
         let step = run.step;
         run.emit(TaskEvent::StepStarted { step });
 
-        let turn = match tokio::time::timeout(left, session.next_turn()).await {
+        let next_turn = tokio::time::timeout(left, session.next_turn());
+        let turn = tokio::select! {
+            t = next_turn => t,
+            () = cancelled(run.deps.control.as_deref()) => {
+                return (failed(FailureKind::Cancelled), answer, Some(session));
+            }
+        };
+        let turn = match turn {
             Err(_) => {
                 return (
                     failed(FailureKind::TimeBudgetExceeded),

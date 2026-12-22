@@ -16,11 +16,30 @@ impl TaskId {
     pub fn new() -> Self {
         Self(Uuid::now_v7())
     }
+
+    /// The 16 bytes of the id (binary WebSocket frames).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(Uuid::from_bytes(bytes))
+    }
 }
 
 impl Default for TaskId {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl std::str::FromStr for TaskId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(s).map(Self)
     }
 }
 
@@ -40,6 +59,13 @@ mod tests {
         let b = TaskId::new();
         assert_ne!(a, b);
         assert!(a < b);
+    }
+
+    #[test]
+    fn ids_parse_what_they_print() {
+        let id = TaskId::new();
+        assert_eq!(id.to_string().parse::<TaskId>().unwrap(), id);
+        assert!("../etc".parse::<TaskId>().is_err());
     }
 
     #[test]

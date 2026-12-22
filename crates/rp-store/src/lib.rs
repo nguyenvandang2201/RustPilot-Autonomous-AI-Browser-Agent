@@ -1,4 +1,6 @@
-//! Persistence of tasks, events, steps and artifacts (SQLite first, PostgreSQL later).
-//!
-//! Skeleton created in Phase 0. Implementation is scheduled for Phase 2 (task T5);
-//! see `IMPLEMENTATION_PLAN.md` (sections 6 and 9) for the design.
+//! Persistence of tasks, events, steps and artifacts: SQLite in WAL mode for now
+//! (ADR-005). Files go to a content-addressed folder; the database keeps their metadata.
+
+mod store;
+
+pub use store::{Artifact, Store, StoreError};

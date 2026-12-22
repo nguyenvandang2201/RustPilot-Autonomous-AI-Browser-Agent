@@ -63,6 +63,14 @@ mod tempdir {
 
 impl Lab {
     async fn start(approve: bool) -> Self {
+        let mut lab = Self::blank(approve).await;
+        let url = lab.server.url("lab/index.html");
+        lab.ok("navigate", json!({ "url": url })).await;
+        lab
+    }
+
+    /// A session still on its first, blank tab.
+    async fn blank(approve: bool) -> Self {
         let server = FixtureServer::start(fixtures_dir()).await.unwrap();
         let cfg = ChromeConfig {
             no_sandbox: std::env::var_os("RP_CHROME_NO_SANDBOX").is_some(),
@@ -83,17 +91,14 @@ impl Lab {
             })
             .await
             .unwrap();
-        let mut lab = Self {
+        Self {
             server,
             browser: Some(browser),
             session: Some(session),
             approver,
             _downloads: downloads,
             next_id: 0,
-        };
-        let url = lab.server.url("lab/index.html");
-        lab.ok("navigate", json!({ "url": url })).await;
-        lab
+        }
     }
 
     fn session(&mut self) -> &mut Session {
@@ -605,4 +610,81 @@ async fn a_crash_ends_a_call_in_progress() {
         lab.finish().await;
         assert!(!profile.exists(), "{} was left behind", profile.display());
     }
+}
+
+/// Waits until the live view shows a frame newer than `after`.
+async fn next_frame(view: &mut rp_browser::LiveView, after: u64) -> u64 {
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        view.frames
+            .wait_for(|f| f.as_ref().is_some_and(|f| f.number > after)),
+    )
+    .await;
+    let frame = r
+        .expect("no new frame within 5 s")
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert!(frame.jpeg.starts_with(&[0xFF, 0xD8]), "not a JPEG");
+    frame.number
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn the_live_view_follows_the_active_tab_and_marks_actions() {
+    let mut lab = Lab::start(true).await;
+    let mut view = lab.session().live_view().await;
+    let first = next_frame(&mut view, 0).await;
+
+    lab.click("\"Hiện kết quả\"").await;
+    let mark = (*view.marks.borrow()).expect("the click was not marked");
+    assert!(
+        mark.width > 0.0 && mark.viewport_width == 1280.0,
+        "{mark:?}"
+    );
+    let after_click = next_frame(&mut view, first).await;
+
+    // A new tab becomes the cast tab.
+    lab.ok("new_tab", json!({})).await;
+    let url = lab.server.url("lab/page2.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    assert!(
+        view.marks.borrow().is_none(),
+        "the mark outlived its action"
+    );
+    next_frame(&mut view, after_click).await;
+    lab.finish().await;
+}
+
+/// As the server does it: the live view starts on the blank tab, before the first page.
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn the_live_view_started_on_a_blank_tab_shows_the_pages_that_follow() {
+    let mut lab = Lab::blank(true).await;
+    let mut view = lab.session().live_view().await;
+    let mut last = 0;
+    for page in ["shop/index.html", "lab/index.html", "forms/index.html"] {
+        let url = lab.server.url(page);
+        lab.ok("navigate", json!({ "url": url })).await;
+        last = next_frame(&mut view, last).await;
+    }
+    lab.finish().await;
+}
+
+/// The plan asks for at least 10 pictures a second while the page changes.
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn the_live_view_keeps_up_with_a_changing_page() {
+    let mut lab = Lab::blank(true).await;
+    let mut view = lab.session().live_view().await;
+    let url = lab.server.url("lab/animation.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    let first = next_frame(&mut view, 0).await;
+    let window = std::time::Duration::from_secs(3);
+    tokio::time::sleep(window).await;
+    let last = view.frames.borrow().as_ref().map_or(first, |f| f.number);
+    let fps = (last - first) as f64 / window.as_secs_f64();
+    println!("live view: {fps:.1} frames/s");
+    assert!(fps >= 10.0, "{fps:.1} frames/s");
+    lab.finish().await;
 }

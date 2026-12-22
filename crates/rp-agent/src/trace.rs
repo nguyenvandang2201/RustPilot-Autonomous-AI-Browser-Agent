@@ -28,6 +28,25 @@ impl Redactor {
         }
     }
 
+    /// `value` with every secret masked in its strings.
+    #[must_use]
+    pub fn scrub<T: serde::Serialize + serde::de::DeserializeOwned>(&self, value: T) -> T {
+        let Ok(json) = serde_json::to_string(&value) else {
+            return value;
+        };
+        let clean = self.apply(&json);
+        if clean == json {
+            return value;
+        }
+        match serde_json::from_str(&clean) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("could not rebuild a redacted value: {e}");
+                value
+            }
+        }
+    }
+
     #[must_use]
     pub fn apply(&self, text: &str) -> String {
         let mut out = rp_policy::redact(text);

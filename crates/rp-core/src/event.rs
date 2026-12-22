@@ -64,6 +64,13 @@ pub enum TaskEvent {
         step: u32,
         text: String,
     },
+    /// The user paused the task; it waits before this step.
+    Paused {
+        step: u32,
+    },
+    Resumed {
+        step: u32,
+    },
     Evaluation {
         passed: bool,
         feedback: String,

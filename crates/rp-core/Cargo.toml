@@ -14,5 +14,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
+# The web UI (rp-protocol on wasm32) uses these types; ids there draw randomness from the browser.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [lints]
 workspace = true

@@ -12,10 +12,12 @@ mod error;
 mod input;
 mod js;
 mod launch;
+mod live;
 mod session;
 mod tab;
 mod wait;
 
 pub use error::BrowserError;
-pub use launch::{Browser, ChromeConfig, find_chrome};
+pub use launch::{Browser, ChromeConfig, chrome_candidates, find_chrome};
+pub use live::{LiveFrame, LiveView, Mark};
 pub use session::{ApprovalNote, BatchReport, Session, SessionOptions};
