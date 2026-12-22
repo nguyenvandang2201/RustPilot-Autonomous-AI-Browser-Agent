@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Tài liệu – Tải xuống</title>
+<style>body { font-family: sans-serif; margin: 24px; } li { margin: 8px 0; }</style>
+</head>
+<body>
+<h1>Tài liệu</h1>
+<p>Các file được tạo ngay trong trình duyệt, không có file nhị phân nào trên máy chủ.</p>
+<ul>
+  <li><button id="csv" type="button">Tải báo cáo (bao-cao.csv)</button></li>
+  <li><button id="exe" type="button">Tải bộ cài (cai-dat.exe)</button></li>
+  <li><button id="big" type="button">Tải dữ liệu lớn (du-lieu-lon.dat)</button></li>
+</ul>
+<script>
+// `?mb=N` sets the size of the large file (default 2 MB).
+const mb = +(new URLSearchParams(location.search).get('mb') || 2);
+function save(name, parts, type) {
+  const url = URL.createObjectURL(new Blob(parts, { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+document.getElementById('csv').addEventListener('click', () =>
+  save('bao-cao.csv', ['thang,doanh_thu\n1,120\n2,98\n'], 'text/csv'));
+document.getElementById('exe').addEventListener('click', () =>
+  save('cai-dat.exe', [new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00])], 'application/octet-stream'));
+document.getElementById('big').addEventListener('click', () =>
+  save('du-lieu-lon.dat', [new Uint8Array(mb * 1024 * 1024)], 'application/octet-stream'));
+</script>
+</body>
+</html>

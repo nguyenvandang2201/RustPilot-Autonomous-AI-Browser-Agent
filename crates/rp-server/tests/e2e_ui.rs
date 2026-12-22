@@ -46,6 +46,8 @@ impl LlmSource for Scripts {
                 max_tokens: 1000,
             },
             judge: None,
+            features: Default::default(),
+            options: Default::default(),
         })
     }
 }
@@ -117,6 +119,7 @@ impl Viewer {
                 policy: Arc::new(RulePolicy::new(PolicyConfig::load("test").unwrap())),
                 approver: Arc::new(Refuse),
                 download_dir: dir.join("viewer-downloads"),
+                features: Default::default(),
             })
             .await
             .unwrap();

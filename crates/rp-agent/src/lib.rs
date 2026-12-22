@@ -1,15 +1,26 @@
-//! The agent loop: model turns, tool calls with policy and approvals, budgets, the judge,
-//! and the trace of each run.
+//! The agent loop: model turns, tool calls with policy and approvals, budgets, planning,
+//! recovery, loop detection, context management, the evaluator, and the trace of each run.
 
 pub mod agent;
+pub mod context;
 pub mod control;
+pub mod evaluator;
 pub mod executor;
-pub mod judge;
+pub mod find;
+pub mod loop_detect;
+pub mod planner;
 pub mod prompt;
+pub mod recovery;
+pub mod setup;
 pub mod trace;
 
-pub use agent::{AgentDeps, TaskResult, run_task, run_task_with_id};
+/// The evaluator under its earlier name.
+pub use evaluator as judge;
+
+pub use agent::{AgentDeps, AgentOptions, RunStats, TaskResult, run_task, run_task_with_id};
 pub use control::{ControlState, TaskControl};
+pub use evaluator::{AcceptAll, Evidence, Judge, LlmJudge, Verdict};
 pub use executor::Executor;
-pub use judge::{AcceptAll, Evidence, Judge, LlmJudge, Verdict};
+pub use find::LlmFinder;
+pub use recovery::RetryPolicy;
 pub use trace::{EventSink, Redactor, TraceWriter};

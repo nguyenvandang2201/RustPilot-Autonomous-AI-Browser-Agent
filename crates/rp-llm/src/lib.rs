@@ -13,6 +13,6 @@ pub use config::{LlmConfig, Profile, ProviderKind};
 pub use openai::OpenAiProvider;
 pub use replay::{RecordingProvider, ReplayProvider};
 pub use types::{
-    AssistantTurn, CustomTool, LlmError, LlmProvider, LlmSession, ModelSettings, Pricing,
-    SessionSetup, StopReason, StructuredRequest, Usage,
+    AssistantTurn, ClearToolUses, ContextPolicy, CustomTool, LlmError, LlmProvider, LlmSession,
+    ModelSettings, Pricing, SessionSetup, StopReason, StructuredRequest, Usage,
 };

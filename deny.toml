@@ -20,6 +20,10 @@ allow = [
     # base16, through Leptos (web UI); public-domain dedication.
     "CC0-1.0",
     "CDLA-Permissive-2.0",
+    # jpeg-encoder (screenshot encoding, Phase 3): "(MIT OR Apache-2.0) AND IJG". The IJG
+    # license is permissive but asks binary distributions to credit the Independent JPEG Group
+    # (done in README.md).
+    "IJG",
     "ISC",
     "MIT",
     "MPL-2.0",

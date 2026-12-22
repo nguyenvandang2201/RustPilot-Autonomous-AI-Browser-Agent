@@ -12,6 +12,9 @@ pub trait Executor: Send {
     async fn page(&self) -> Option<(String, String)>;
     /// A JPEG of the active tab for the trace.
     async fn screenshot(&self) -> Option<Vec<u8>>;
+    /// A number that changes when the active page's content changes (loop detection);
+    /// `None` when it cannot be known.
+    async fn fingerprint(&self) -> Option<u64>;
 }
 
 #[async_trait]
@@ -26,5 +29,9 @@ impl Executor for Session {
 
     async fn screenshot(&self) -> Option<Vec<u8>> {
         self.trace_screenshot().await
+    }
+
+    async fn fingerprint(&self) -> Option<u64> {
+        Session::fingerprint(self).await
     }
 }

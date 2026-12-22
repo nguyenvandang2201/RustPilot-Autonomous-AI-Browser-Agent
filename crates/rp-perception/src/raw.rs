@@ -101,6 +101,9 @@ pub struct RawSnapshot {
     pub viewport: Viewport,
     pub ax: Vec<RawAxNode>,
     pub dom: Vec<RawDomNode>,
+    /// The iframes, with content boxes in the top page's document coordinates (like `dom`).
+    #[serde(default)]
+    pub frames: Vec<crate::frames::FrameBox>,
 }
 
 impl RawDomNode {

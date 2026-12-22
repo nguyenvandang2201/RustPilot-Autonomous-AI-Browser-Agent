@@ -61,6 +61,7 @@ impl Env {
                 policy: Arc::new(RulePolicy::new(PolicyConfig::load("test").unwrap())),
                 approver: approver.clone(),
                 download_dir: root.join("downloads"),
+                features: Default::default(),
             })
             .await
             .unwrap();
@@ -103,6 +104,7 @@ impl Env {
             sinks: vec![trace.clone()],
             trace: Some(trace.clone()),
             control: None,
+            options: Default::default(),
         };
         let r = run_task_with_id(task_id, &spec, self.session.as_mut().unwrap(), &deps).await;
         (r.status, r.answer, trace.dir().to_owned())

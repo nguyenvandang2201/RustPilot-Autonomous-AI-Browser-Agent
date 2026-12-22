@@ -77,6 +77,7 @@ pub fn calls(list: Vec<(&str, Value)>) -> AssistantTurn {
         usage: Usage::default(),
         model: "scripted".into(),
         fell_back: false,
+        compacted: false,
     }
 }
 
@@ -91,6 +92,7 @@ pub fn answer(text: &str) -> AssistantTurn {
         usage: Usage::default(),
         model: "scripted".into(),
         fell_back: false,
+        compacted: false,
     }
 }
 
@@ -104,8 +106,11 @@ pub fn stopped(stop: StopReason) -> AssistantTurn {
 pub struct ScriptedProvider {
     steps: Arc<Mutex<VecDeque<Step>>>,
     structured: Arc<Mutex<VecDeque<Value>>>,
+    errors: Arc<Mutex<VecDeque<LlmError>>>,
     /// The setups sessions were started with (system prompt, task, tools).
     pub setups: Arc<Mutex<Vec<SessionSetup>>>,
+    /// Every `structured` request (judge, planner, helpers), in order.
+    pub requests: Arc<Mutex<Vec<StructuredRequest>>>,
 }
 
 impl ScriptedProvider {
@@ -114,11 +119,31 @@ impl ScriptedProvider {
         Self {
             steps: Arc::new(Mutex::new(steps.into())),
             structured: Arc::new(Mutex::new(VecDeque::new())),
+            errors: Arc::new(Mutex::new(VecDeque::new())),
             setups: Arc::new(Mutex::new(Vec::new())),
+            requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Answers for `structured` requests (the judge), in order.
+    /// Errors returned by the next turns before the script goes on (one per turn).
+    #[must_use]
+    pub fn with_turn_errors(self, errors: Vec<LlmError>) -> Self {
+        if let Ok(mut q) = self.errors.lock() {
+            q.extend(errors);
+        }
+        self
+    }
+
+    /// The prompts of the `structured` requests so far.
+    #[must_use]
+    pub fn structured_prompts(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .map(|r| r.iter().map(|q| q.prompt.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Answers for `structured` requests (judge, planner, helpers), in order.
     #[must_use]
     pub fn with_structured(self, answers: Vec<Value>) -> Self {
         if let Ok(mut q) = self.structured.lock() {
@@ -151,6 +176,7 @@ impl LlmProvider for ScriptedProvider {
         }
         Ok(Box::new(ScriptedSession {
             steps: Arc::clone(&self.steps),
+            errors: Arc::clone(&self.errors),
             task,
             turn: 0,
             results: Vec::new(),
@@ -159,7 +185,10 @@ impl LlmProvider for ScriptedProvider {
         }))
     }
 
-    async fn structured(&self, _request: StructuredRequest) -> Result<(Value, Usage), LlmError> {
+    async fn structured(&self, request: StructuredRequest) -> Result<(Value, Usage), LlmError> {
+        if let Ok(mut r) = self.requests.lock() {
+            r.push(request);
+        }
         let next = self.structured.lock().ok().and_then(|mut q| q.pop_front());
         next.map(|v| (v, Usage::default()))
             .ok_or_else(|| LlmError::Api("the script has no structured answer left".into()))
@@ -168,6 +197,7 @@ impl LlmProvider for ScriptedProvider {
 
 struct ScriptedSession {
     steps: Arc<Mutex<VecDeque<Step>>>,
+    errors: Arc<Mutex<VecDeque<LlmError>>>,
     task: String,
     turn: usize,
     results: Vec<ToolOutcome>,
@@ -178,6 +208,9 @@ struct ScriptedSession {
 #[async_trait]
 impl LlmSession for ScriptedSession {
     async fn next_turn(&mut self) -> Result<AssistantTurn, LlmError> {
+        if let Some(e) = self.errors.lock().ok().and_then(|mut q| q.pop_front()) {
+            return Err(e);
+        }
         let step = self.steps.lock().ok().and_then(|mut q| q.pop_front());
         let Some(mut step) = step else {
             return Err(LlmError::Api(format!(

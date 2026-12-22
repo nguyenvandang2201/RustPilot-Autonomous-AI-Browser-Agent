@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Bàn hỗ trợ – Phiếu yêu cầu</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  header { background: #1d3557; color: #fff; padding: 12px 24px; display: flex; gap: 16px; align-items: center; }
+  header a { color: #fff; }
+  main { padding: 24px; max-width: 900px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #ddd; padding: 6px 8px; text-align: left; }
+  .toolbar { display: flex; gap: 12px; margin-bottom: 12px; }
+  .toast { position: fixed; right: 16px; bottom: 16px; background: #2a9d8f; color: #fff; padding: 10px 16px; border-radius: 6px; }
+  #last-action { font-size: 14px; color: #ccc; margin-left: auto; }
+  dl { display: grid; grid-template-columns: 160px 1fr; gap: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Bàn hỗ trợ</strong>
+  <a href="?" data-link>Danh sách phiếu</a>
+  <span id="last-action"></span>
+</header>
+<main id="app"><p>Đang tải…</p></main>
+<script>
+// A single-page app: views change with history.pushState, data arrives after a delay,
+// and nothing below is in the HTML the server sent.
+const TICKETS = [
+  { id: 'T-1041', title: 'Không đăng nhập được trên điện thoại', customer: 'Nguyễn Thu Trang', owner: 'Lê Hoàng Nam', status: 'Mở', priority: 'Cao', created: '02/03/2025' },
+  { id: 'T-1042', title: 'Không nhận được email xác nhận', customer: 'Trần Văn Bình', owner: 'Phạm Minh Tuấn', status: 'Đang xử lý', priority: 'Trung bình', created: '03/03/2025' },
+  { id: 'T-1043', title: 'Hoá đơn tháng 2 bị tính hai lần', customer: 'Đỗ Thị Mai', owner: 'Lê Hoàng Nam', status: 'Mở', priority: 'Cao', created: '03/03/2025' },
+  { id: 'T-1044', title: 'Đề nghị thêm xuất file Excel', customer: 'Vũ Quốc Huy', owner: 'Ngô Thanh Hà', status: 'Mở', priority: 'Thấp', created: '04/03/2025' },
+  { id: 'T-1045', title: 'Yêu cầu hoàn tiền đơn DH-8812', customer: 'Bùi Ngọc Ánh', owner: 'Ngô Thanh Hà', status: 'Đang xử lý', priority: 'Cao', created: '05/03/2025' },
+  { id: 'T-1046', title: 'Trang thanh toán tải rất chậm', customer: 'Hoàng Gia Bảo', owner: 'Phạm Minh Tuấn', status: 'Mở', priority: 'Cao', created: '05/03/2025' },
+  { id: 'T-1047', title: 'Sai địa chỉ giao hàng', customer: 'Lý Thanh Tâm', owner: 'Lê Hoàng Nam', status: 'Đã đóng', priority: 'Cao', created: '06/03/2025' },
+  { id: 'T-1048', title: 'Không đổi được mật khẩu', customer: 'Phan Anh Thư', owner: 'Ngô Thanh Hà', status: 'Mở', priority: 'Trung bình', created: '07/03/2025' },
+];
+const saved = JSON.parse(sessionStorage.getItem('spa-tickets') || '{}');
+for (const t of TICKETS) Object.assign(t, saved[t.id] || {});
+
+function persist(t) {
+  saved[t.id] = { status: t.status, note: t.note };
+  sessionStorage.setItem('spa-tickets', JSON.stringify(saved));
+}
+function showLast() {
+  const last = sessionStorage.getItem('spa-last');
+  document.getElementById('last-action').textContent = last ? 'Thao tác gần nhất: ' + last : '';
+}
+function toast(text) {
+  const d = document.createElement('div');
+  d.className = 'toast'; d.setAttribute('role', 'status'); d.textContent = text;
+  document.body.appendChild(d);
+  setTimeout(() => d.remove(), 2500);
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+function go(search) {
+  history.pushState({}, '', search || location.pathname);
+  render();
+}
+
+function list() {
+  const p = new URLSearchParams(location.search);
+  const status = p.get('status') || '';
+  const q = (p.get('q') || '').toLowerCase();
+  const rows = TICKETS.filter(t => (!status || t.status === status) && (!q || t.title.toLowerCase().includes(q)));
+  app.innerHTML = `
+    <h1>Phiếu yêu cầu</h1>
+    <div class="toolbar">
+      <label>Trạng thái <select id="status">
+        ${['', 'Mở', 'Đang xử lý', 'Đã đóng'].map(s => `<option value="${s}" ${s === status ? 'selected' : ''}>${s || 'Tất cả'}</option>`).join('')}
+      </select></label>
+      <label>Tìm theo tiêu đề <input id="q" value="${esc(p.get('q') || '')}"></label>
+    </div>
+    <table>
+      <thead><tr><th>Mã</th><th>Tiêu đề</th><th>Ưu tiên</th><th>Trạng thái</th></tr></thead>
+      <tbody>${rows.map(t => `<tr><td>${t.id}</td><td><a href="?ticket=${t.id}" data-link>${esc(t.title)}</a></td><td>${t.priority}</td><td>${t.status}</td></tr>`).join('')}</tbody>
+    </table>
+    <p>${rows.length} phiếu</p>`;
+  const update = () => {
+    const n = new URLSearchParams();
+    const s = document.getElementById('status').value, v = document.getElementById('q').value;
+    if (s) n.set('status', s);
+    if (v) n.set('q', v);
+    history.replaceState({}, '', n.toString() ? '?' + n : location.pathname);
+    list();
+    document.getElementById('q').focus();
+    const q = document.getElementById('q'); q.setSelectionRange(q.value.length, q.value.length);
+  };
+  document.getElementById('status').addEventListener('change', update);
+  document.getElementById('q').addEventListener('input', update);
+}
+
+function detail(id) {
+  const t = TICKETS.find(x => x.id === id);
+  if (!t) { app.innerHTML = '<h1>Không tìm thấy phiếu</h1>'; return; }
+  app.innerHTML = `
+    <p><a href="?" data-link>← Quay lại danh sách</a></p>
+    <h1>${t.id}: ${esc(t.title)}</h1>
+    <dl>
+      <dt>Khách hàng</dt><dd>${esc(t.customer)}</dd>
+      <dt>Người phụ trách</dt><dd>${esc(t.owner)}</dd>
+      <dt>Mức ưu tiên</dt><dd>${t.priority}</dd>
+      <dt>Ngày tạo</dt><dd>${t.created}</dd>
+      <dt>Trạng thái</dt><dd id="status-text">${t.status}</dd>
+      <dt>Ghi chú</dt><dd id="note-text">${esc(t.note || '—')}</dd>
+    </dl>
+    <h2>Cập nhật phiếu</h2>
+    <form id="update">
+      <label>Trạng thái mới <select name="status">
+        ${['Mở', 'Đang xử lý', 'Đã đóng'].map(s => `<option ${s === t.status ? 'selected' : ''}>${s}</option>`).join('')}
+      </select></label>
+      <label>Ghi chú <input name="note" value="${esc(t.note || '')}"></label>
+      <button type="submit">Lưu thay đổi</button>
+    </form>`;
+  document.getElementById('update').addEventListener('submit', e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    t.status = f.get('status'); t.note = f.get('note');
+    persist(t);
+    sessionStorage.setItem('spa-last', `${t.id}: ${t.status}${t.note ? ' — ' + t.note : ''}`);
+    // Saving takes a moment, like a real API call.
+    setTimeout(() => { detail(t.id); showLast(); toast('Đã lưu phiếu ' + t.id); }, 400);
+  });
+}
+
+function render() {
+  showLast();
+  const id = new URLSearchParams(location.search).get('ticket');
+  if (id) detail(id); else list();
+}
+
+document.addEventListener('click', e => {
+  const a = e.target.closest('a[data-link]');
+  if (!a) return;
+  e.preventDefault();
+  go(a.getAttribute('href') === '?' ? '' : a.getAttribute('href'));
+});
+window.addEventListener('popstate', render);
+const app = document.getElementById('app');
+// The first data arrives after a delay.
+setTimeout(render, 600);
+</script>
+</body>
+</html>

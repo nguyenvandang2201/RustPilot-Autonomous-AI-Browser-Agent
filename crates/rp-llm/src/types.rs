@@ -75,6 +75,9 @@ pub struct AssistantTurn {
     /// Whether a server-side fallback happened during this turn.
     #[serde(default)]
     pub fell_back: bool,
+    /// Whether the provider compacted the earlier conversation into a summary in this turn.
+    #[serde(default)]
+    pub compacted: bool,
 }
 
 /// Model choice for one role (actor, judge, ...).
@@ -95,6 +98,28 @@ pub struct CustomTool {
     pub input_schema: Value,
 }
 
+/// Clearing old tool results once the context grows (`clear_tool_uses_20250919`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearToolUses {
+    /// Clear when the prompt reaches this many input tokens.
+    pub trigger_tokens: u32,
+    /// The most recent tool uses kept intact.
+    pub keep_tool_uses: u32,
+    /// Only clear when at least this many tokens go (a clear invalidates the prompt cache).
+    pub clear_at_least_tokens: u32,
+    /// Tools whose uses are never cleared.
+    pub exclude_tools: Vec<String>,
+}
+
+/// How a long conversation is kept inside the context window. Providers that cannot do this
+/// server-side ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextPolicy {
+    pub clear_tool_uses: Option<ClearToolUses>,
+    /// Summarize the earlier conversation when the prompt reaches this many tokens.
+    pub compact_at_tokens: Option<u32>,
+}
+
 /// What a new session starts with. Both are frozen for the whole session (prompt caching).
 #[derive(Debug, Clone)]
 pub struct SessionSetup {
@@ -103,6 +128,7 @@ pub struct SessionSetup {
     pub task: String,
     pub tools: Vec<CustomTool>,
     pub settings: ModelSettings,
+    pub context: ContextPolicy,
 }
 
 /// A one-shot request whose answer must follow a JSON schema (used by the judge).
@@ -120,12 +146,23 @@ pub enum LlmError {
     Credentials(String),
     #[error("LLM API error: {0}")]
     Api(String),
+    /// Rate limits, overload, server errors, timeouts and lost connections: a later retry
+    /// may succeed.
+    #[error("LLM API temporarily unavailable: {0}")]
+    Retryable(String),
     #[error("the LLM reply could not be read: {0}")]
     Decode(String),
     #[error("configuration error: {0}")]
     Config(String),
     #[error("replay: {0}")]
     Replay(String),
+}
+
+impl LlmError {
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
 }
 
 /// An append-only conversation with one model.

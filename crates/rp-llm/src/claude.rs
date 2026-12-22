@@ -4,23 +4,27 @@ use std::collections::BTreeMap;
 
 use anthropic::Client;
 use anthropic::types::beta::messages::{
-    BetaBrowserToolset20260801, BetaCacheControl, BetaContentBlock, BetaEffortLevel,
-    BetaFallbacksParam, BetaJsonOutputFormat, BetaMessage, BetaMessageParam, BetaOutputConfig,
-    BetaStopReason, BetaThinkingConfigAdaptive, BetaThinkingConfigParam, BetaThinkingDisplayMode,
-    BetaTool, BetaToolInputSchema, BetaToolResultBlockParam, BetaToolResultBlockParamContentItem,
-    MessageCreateParams,
+    BetaBrowserToolset20260801, BetaCacheControl, BetaContentBlock, BetaContextManagementConfig,
+    BetaContextManagementConfigEdit, BetaEffortLevel, BetaFallbacksParam, BetaJsonOutputFormat,
+    BetaMessage, BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaThinkingConfigAdaptive,
+    BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
+    BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, MessageCreateParams,
 };
 use async_trait::async_trait;
 use rp_core::{ContentBlock, ToolCall, ToolOutcome};
 use serde_json::{Value, json};
 
 use crate::types::{
-    AssistantTurn, LlmError, LlmProvider, LlmSession, Pricing, SessionSetup, StopReason,
-    StructuredRequest, Usage,
+    AssistantTurn, ContextPolicy, LlmError, LlmProvider, LlmSession, Pricing, SessionSetup,
+    StopReason, StructuredRequest, Usage,
 };
 
 /// Beta header for server-side fallbacks after a refusal.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// Beta header for clearing old tool results (`clear_tool_uses_20250919`).
+pub const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+/// Beta header for server-side compaction (`compact_20260112`).
+pub const COMPACTION_BETA: &str = "compact-2026-01-12";
 
 /// The Claude provider.
 pub struct ClaudeProvider {
@@ -99,6 +103,16 @@ fn drop_refused_attempt(reply: &mut BetaMessage) -> bool {
     }
 }
 
+/// Sorts SDK errors into ones a later retry may fix and the rest.
+fn api_error(e: impl Into<anthropic::Error>) -> LlmError {
+    let e: anthropic::Error = e.into();
+    if e.is_retryable() {
+        LlmError::Retryable(e.to_string())
+    } else {
+        LlmError::Api(e.to_string())
+    }
+}
+
 /// Streams one request and returns the whole reply.
 async fn stream(client: &Client, params: &MessageCreateParams) -> Result<BetaMessage, LlmError> {
     let mut s = client
@@ -107,16 +121,38 @@ async fn stream(client: &Client, params: &MessageCreateParams) -> Result<BetaMes
         .create_stream(params)
         .accumulate()
         .await
-        .map_err(|e| LlmError::Api(e.to_string()))?;
-    while s
-        .try_next()
-        .await
-        .map_err(|e| LlmError::Api(e.to_string()))?
-        .is_some()
-    {}
-    s.final_message()
-        .await
-        .map_err(|e| LlmError::Api(e.to_string()))
+        .map_err(api_error)?;
+    while s.try_next().await.map_err(api_error)?.is_some() {}
+    s.final_message().await.map_err(api_error)
+}
+
+/// The `context_management` edits for a policy, with the beta headers they need.
+fn context_management(
+    policy: &ContextPolicy,
+) -> Option<(BetaContextManagementConfig, Vec<&'static str>)> {
+    let mut config = BetaContextManagementConfig::new();
+    let mut betas = Vec::new();
+    if let Some(c) = &policy.clear_tool_uses {
+        let mut edit = json!({
+            "type": "clear_tool_uses_20250919",
+            "trigger": { "type": "input_tokens", "value": c.trigger_tokens },
+            "keep": { "type": "tool_uses", "value": c.keep_tool_uses },
+            "clear_at_least": { "type": "input_tokens", "value": c.clear_at_least_tokens },
+        });
+        if !c.exclude_tools.is_empty() {
+            edit["exclude_tools"] = json!(c.exclude_tools);
+        }
+        config = config.add_edit(BetaContextManagementConfigEdit::from_raw(edit));
+        betas.push(CONTEXT_MANAGEMENT_BETA);
+    }
+    if let Some(tokens) = policy.compact_at_tokens {
+        config = config.add_edit(BetaContextManagementConfigEdit::from_raw(json!({
+            "type": "compact_20260112",
+            "trigger": { "type": "input_tokens", "value": tokens },
+        })));
+        betas.push(COMPACTION_BETA);
+    }
+    (!betas.is_empty()).then_some((config, betas))
 }
 
 /// Builds the `tool_result` blocks for a batch, in call order.
@@ -207,6 +243,12 @@ impl LlmProvider for ClaudeProvider {
             // Top-level auto-caching: the breakpoint follows the end of the growing history.
             .cache_control(BetaCacheControl::ephemeral())
             .add_tool(BetaBrowserToolset20260801::new());
+        if let Some((config, betas)) = context_management(&setup.context) {
+            for b in betas {
+                params = params.add_beta(b);
+            }
+            params = params.context_management(config);
+        }
         // Tools sorted by name: a stable prefix for caching.
         let mut tools = setup.tools.clone();
         tools.sort_by(|a, b| a.name.cmp(&b.name));
@@ -310,6 +352,8 @@ impl LlmSession for ClaudeSession {
         self.flush_notes();
         let mut reply = stream(&self.client, &self.params).await?;
         let fell_back = drop_refused_attempt(&mut reply);
+        // Compaction blocks stay in the history: the API uses them in place of what they summarize.
+        let compacted = reply.content.iter().any(|b| b.kind() == "compaction");
         // The API rejects empty text blocks in requests.
         reply
             .content
@@ -342,6 +386,7 @@ impl LlmSession for ClaudeSession {
             usage,
             model: reply.model.to_string(),
             fell_back,
+            compacted,
         };
         if !reply.content.is_empty() {
             self.push(reply.into(), Role::Assistant);

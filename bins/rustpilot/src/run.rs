@@ -6,10 +6,16 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::Args;
-use rp_agent::{AcceptAll, AgentDeps, EventSink, Judge, LlmJudge, TraceWriter, run_task_with_id};
-use rp_browser::{Browser, ChromeConfig, SessionOptions};
+use rp_agent::setup::{self, Toggles};
+use rp_agent::{
+    AcceptAll, AgentDeps, AgentOptions, EventSink, Judge, LlmJudge, TraceWriter, run_task_with_id,
+};
+use rp_browser::{Browser, ChromeConfig, SessionFeatures, SessionOptions, VisionMode};
 use rp_core::{Approver, Human, Limits, TaskId, TaskSpec, TaskStatus};
-use rp_llm::{LlmConfig, LlmProvider, ModelSettings, RecordingProvider, ReplayProvider};
+use rp_llm::{
+    LlmConfig, LlmProvider, ModelSettings, ProviderKind, RecordingProvider, ReplayProvider,
+};
+use rp_memory::HintStore;
 use rp_policy::{PolicyConfig, RulePolicy};
 
 use crate::console::{Progress, TerminalApprover, TerminalHuman};
@@ -39,6 +45,32 @@ pub struct Common {
     /// Print the model's thinking summaries.
     #[arg(long, short)]
     pub verbose: bool,
+    /// Screenshots: when the model asks (`auto`), after every action (`always`) or never.
+    /// Default: `never` for profiles with `vision = false`, else `auto`.
+    #[arg(long, value_enum)]
+    pub vision: Option<Vision>,
+    /// No numbered boxes (Set-of-Mark) on screenshots.
+    #[arg(long)]
+    pub no_set_of_mark: bool,
+    /// No planner: the agent plans by itself with `update_plan`.
+    #[arg(long)]
+    pub no_plan: bool,
+    /// Word matching for `find` instead of a model.
+    #[arg(long)]
+    pub no_llm_find: bool,
+    /// Site hints file.
+    #[arg(long, default_value = "memory/site-hints.json")]
+    pub memory_file: PathBuf,
+    /// Neither read nor learn site hints.
+    #[arg(long)]
+    pub no_memory: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Vision {
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Debug, Args)]
@@ -74,6 +106,32 @@ pub struct Llm {
     pub provider: Arc<dyn LlmProvider>,
     pub actor: ModelSettings,
     pub judge_settings: ModelSettings,
+    pub kind: ProviderKind,
+    /// Whether the model reads images.
+    pub vision: bool,
+}
+
+/// Session features and agent options from the command line and the model profile.
+pub fn features(common: &Common, llm: &Llm) -> anyhow::Result<(SessionFeatures, AgentOptions)> {
+    let mut t = Toggles::standard(llm.vision, llm.kind == ProviderKind::Anthropic);
+    match common.vision {
+        Some(Vision::Auto) => t.vision = VisionMode::Auto,
+        Some(Vision::Always) => t.vision = VisionMode::Always,
+        Some(Vision::Never) => t.vision = VisionMode::Never,
+        None => {}
+    }
+    t.set_of_mark = !common.no_set_of_mark && t.vision != VisionMode::Never;
+    t.planner = !common.no_plan;
+    t.llm_find = !common.no_llm_find;
+    let memory = if common.no_memory {
+        None
+    } else {
+        Some(Arc::new(
+            HintStore::open(&common.memory_file)
+                .with_context(|| format!("site hints file {}", common.memory_file.display()))?,
+        ))
+    };
+    Ok(setup::standard(&llm.provider, &llm.actor, t, memory))
 }
 
 pub fn llm(common: &Common, record: Option<&Path>, replay: Option<&Path>) -> anyhow::Result<Llm> {
@@ -91,6 +149,8 @@ pub fn llm(common: &Common, record: Option<&Path>, replay: Option<&Path>) -> any
         provider,
         actor: profile.actor.clone(),
         judge_settings: profile.judge.clone(),
+        kind: profile.provider,
+        vision: profile.vision,
     })
 }
 
@@ -147,6 +207,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<bool> {
     let approver: Arc<dyn Approver> = Arc::new(TerminalApprover::new());
     let human: Arc<dyn Human> = Arc::new(TerminalHuman::new());
 
+    let (session_features, options) = features(&args.common, &llm)?;
     let browser = Browser::launch(&chrome(&args.common)).await?;
     let outcome = async {
         let mut session = browser
@@ -154,6 +215,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<bool> {
                 policy: Arc::new(RulePolicy::new(policy_config)),
                 approver,
                 download_dir: download_dir(&trace),
+                features: session_features,
             })
             .await?;
         let deps = AgentDeps {
@@ -169,6 +231,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<bool> {
             ],
             trace: Some(trace.clone()),
             control: None,
+            options,
         };
         let result = tokio::select! {
             r = run_task_with_id(task_id, &spec, &mut session, &deps) => Some(r),

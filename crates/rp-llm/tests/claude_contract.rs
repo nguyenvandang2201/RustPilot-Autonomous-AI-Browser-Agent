@@ -10,8 +10,8 @@ use anthropic::transport::mock::MockHttpClient;
 use anthropic::types::beta::messages::{BetaMessage, BetaToolUseBlockParam};
 use rp_core::{BrowserState, ContentBlock, StateChange, TabEntry, ToolOutcome};
 use rp_llm::{
-    ClaudeProvider, LlmProvider, ModelSettings, Pricing, SessionSetup, StopReason,
-    StructuredRequest, tools,
+    ClaudeProvider, ClearToolUses, ContextPolicy, LlmError, LlmProvider, ModelSettings, Pricing,
+    SessionSetup, StopReason, StructuredRequest, tools,
 };
 use serde_json::{Value, json};
 
@@ -130,6 +130,7 @@ async fn a_session_follows_the_contract() {
             task: "Buy a shirt.".into(),
             tools: vec![tools::ask_human()],
             settings: settings(),
+            context: Default::default(),
         })
         .unwrap();
 
@@ -264,6 +265,7 @@ async fn notes_after_the_models_turn_go_in_a_user_message() {
             task: "t".into(),
             tools: vec![],
             settings: settings(),
+            context: Default::default(),
         })
         .unwrap();
     session.next_turn().await.unwrap();
@@ -304,4 +306,219 @@ async fn structured_requests_return_json() {
     assert_eq!(body["output_config"]["format"]["type"], "json_schema");
     assert_eq!(body["output_config"]["format"]["schema"], schema);
     assert_eq!(body["stream"], true);
+}
+
+fn sse(events: &[(String, Value)]) -> String {
+    events
+        .iter()
+        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+        .collect()
+}
+
+#[tokio::test]
+async fn context_management_is_requested_and_compaction_blocks_are_kept() {
+    let mock = MockHttpClient::new();
+    let mut reply = events(
+        &BetaMessage::mock("Working on it."),
+        usage(160_000, 300, 0, 0),
+    );
+    // A compaction block before the text: the API summarized the earlier conversation.
+    let compaction = json!({
+        "type": "content_block_start",
+        "index": 0,
+        "content_block": { "type": "compaction", "content": "Summary of steps 1-40." }
+    });
+    reply.insert(1, ("content_block_start".into(), compaction));
+    reply.insert(
+        2,
+        (
+            "content_block_stop".into(),
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+    );
+    for (_, e) in reply.iter_mut().skip(3) {
+        if let Some(i) = e.get("index").and_then(Value::as_u64) {
+            e["index"] = json!(i + 1);
+        }
+    }
+    mock.push_events(reply);
+    mock.push_events(events(&BetaMessage::mock("Done."), usage(5_000, 10, 0, 0)));
+
+    let provider = ClaudeProvider::with_client(mock.client(), pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![],
+            settings: settings(),
+            context: ContextPolicy {
+                clear_tool_uses: Some(ClearToolUses {
+                    trigger_tokens: 80_000,
+                    keep_tool_uses: 6,
+                    clear_at_least_tokens: 20_000,
+                    exclude_tools: vec!["save_finding".into()],
+                }),
+                compact_at_tokens: Some(150_000),
+            },
+        })
+        .unwrap();
+    let turn = session.next_turn().await.unwrap();
+    assert!(turn.compacted);
+    assert_eq!(turn.text, "Working on it.");
+    session.push_user("Continue.");
+    let turn = session.next_turn().await.unwrap();
+    assert!(!turn.compacted);
+
+    let requests = mock.requests();
+    let first = requests[0].json();
+    let edits = first["context_management"]["edits"].as_array().unwrap();
+    assert_eq!(edits[0]["type"], "clear_tool_uses_20250919");
+    assert_eq!(edits[0]["trigger"]["value"], 80_000);
+    assert_eq!(edits[0]["keep"]["type"], "tool_uses");
+    assert_eq!(edits[0]["exclude_tools"][0], "save_finding");
+    assert_eq!(edits[1]["type"], "compact_20260112");
+    assert_eq!(edits[1]["trigger"]["value"], 150_000);
+    let betas = requests[0].header("anthropic-beta").unwrap_or_default();
+    for b in [
+        "server-side-fallback-2026-07-01",
+        "context-management-2025-06-27",
+        "compact-2026-01-12",
+    ] {
+        assert!(betas.contains(b), "{b} missing from {betas}");
+    }
+    // The compaction block goes back to the API exactly as received.
+    let second = requests[1].json();
+    let assistant = &second["messages"][1]["content"];
+    assert_eq!(assistant[0]["type"], "compaction");
+    assert_eq!(assistant[0]["content"], "Summary of steps 1-40.");
+}
+
+#[tokio::test]
+async fn sessions_without_a_policy_send_no_context_management() {
+    let mock = MockHttpClient::new();
+    mock.push_events(events(&BetaMessage::mock("ok"), usage(1, 1, 0, 0)));
+    let provider = ClaudeProvider::with_client(mock.client(), pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![],
+            settings: settings(),
+            context: ContextPolicy::default(),
+        })
+        .unwrap();
+    session.next_turn().await.unwrap();
+    let req = mock.last_request();
+    assert!(req.json().get("context_management").is_none());
+    assert!(
+        !req.header("anthropic-beta")
+            .unwrap_or_default()
+            .contains("compact")
+    );
+}
+
+#[tokio::test]
+async fn overload_and_rate_limits_are_retryable_and_leave_the_history_unchanged() {
+    let mock = MockHttpClient::new();
+    let overloaded = json!({ "type": "error", "error": { "type": "overloaded_error", "message": "Overloaded" } });
+    // The SDK retries twice by itself; the third failure reaches RustPilot.
+    for _ in 0..3 {
+        mock.push_json(529, overloaded.clone());
+    }
+    mock.push_json(
+        400,
+        json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "bad" } }),
+    );
+    mock.push_events(events(&BetaMessage::mock("ok"), usage(1, 1, 0, 0)));
+    let provider = ClaudeProvider::with_client(mock.client(), pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![],
+            settings: settings(),
+            context: ContextPolicy::default(),
+        })
+        .unwrap();
+    session.push_system("note");
+    let err = session.next_turn().await.unwrap_err();
+    assert!(err.is_retryable(), "{err}");
+    let err = session.next_turn().await.unwrap_err();
+    assert!(
+        matches!(err, LlmError::Api(_)),
+        "a 400 is not retried: {err}"
+    );
+    let turn = session.next_turn().await.unwrap();
+    assert_eq!(turn.text, "ok");
+    // Failed attempts added nothing: the last request has the task and the note only.
+    let messages = mock.last_request().json()["messages"].clone();
+    assert_eq!(messages.as_array().unwrap().len(), 2, "{messages:#}");
+    assert_eq!(messages[1]["role"], "system");
+}
+
+/// Chaos: a real HTTP server that answers 429, 500 and 529 before it answers properly.
+#[tokio::test]
+async fn real_http_errors_from_the_api_are_classified() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let err = |status: u16, kind: &str| {
+        ResponseTemplate::new(status)
+            .insert_header("content-type", "application/json")
+            .insert_header("retry-after-ms", "1")
+            .set_body_json(json!({ "type": "error", "error": { "type": kind, "message": kind } }))
+    };
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(err(429, "rate_limit_error"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(err(500, "api_error"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(err(529, "overloaded_error"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse(&events(
+                    &BetaMessage::mock("recovered"),
+                    usage(1, 1, 0, 0),
+                ))),
+        )
+        .mount(&server)
+        .await;
+
+    let client = anthropic::Client::builder()
+        .base_url(server.uri())
+        .api_key("test-key")
+        .max_retries(0)
+        .build()
+        .unwrap();
+    let provider = ClaudeProvider::with_client(client, pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![],
+            settings: settings(),
+            context: ContextPolicy::default(),
+        })
+        .unwrap();
+    for status in [429, 500, 529] {
+        let e = session.next_turn().await.unwrap_err();
+        assert!(e.is_retryable(), "{status}: {e}");
+    }
+    assert_eq!(session.next_turn().await.unwrap().text, "recovered");
 }

@@ -10,7 +10,10 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rp_browser::{BatchReport, Browser, ChromeConfig, Session, SessionOptions};
+use rp_browser::{
+    BatchReport, Browser, ChromeConfig, DownloadLimits, Session, SessionFeatures, SessionOptions,
+    VisionMode,
+};
 use rp_core::outcome::HALT_TEXT;
 use rp_core::{ApprovalRequest, Approver, ContentBlock, StateChange, ToolCall, ToolOutcome};
 use rp_policy::{PolicyConfig, RulePolicy};
@@ -36,7 +39,7 @@ struct Lab {
     browser: Option<Browser>,
     session: Option<Session>,
     approver: Arc<FixedApprover>,
-    _downloads: tempdir::Dir,
+    downloads: tempdir::Dir,
     next_id: u32,
 }
 
@@ -71,11 +74,23 @@ impl Lab {
 
     /// A session still on its first, blank tab.
     async fn blank(approve: bool) -> Self {
+        Self::blank_with(approve, SessionFeatures::default(), None).await
+    }
+
+    /// Like [`blank`](Self::blank), with Phase 3 features and another window size.
+    async fn blank_with(
+        approve: bool,
+        features: SessionFeatures,
+        viewport: Option<(u32, u32)>,
+    ) -> Self {
         let server = FixtureServer::start(fixtures_dir()).await.unwrap();
-        let cfg = ChromeConfig {
+        let mut cfg = ChromeConfig {
             no_sandbox: std::env::var_os("RP_CHROME_NO_SANDBOX").is_some(),
             ..ChromeConfig::default()
         };
+        if let Some(v) = viewport {
+            cfg.viewport = v;
+        }
         let browser = Browser::launch(&cfg).await.unwrap();
         let approver = Arc::new(FixedApprover {
             answer: approve,
@@ -88,6 +103,7 @@ impl Lab {
                 policy: Arc::new(policy),
                 approver: approver.clone(),
                 download_dir: downloads.0.clone(),
+                features,
             })
             .await
             .unwrap();
@@ -96,7 +112,7 @@ impl Lab {
             browser: Some(browser),
             session: Some(session),
             approver,
-            _downloads: downloads,
+            downloads,
             next_id: 0,
         }
     }
@@ -686,5 +702,403 @@ async fn the_live_view_keeps_up_with_a_changing_page() {
     let fps = (last - first) as f64 / window.as_secs_f64();
     println!("live view: {fps:.1} frames/s");
     assert!(fps >= 10.0, "{fps:.1} frames/s");
+    lab.finish().await;
+}
+
+// ---- Phase 3 ------------------------------------------------------------------------
+
+fn image_of(out: &ToolOutcome) -> Option<(u32, u32)> {
+    out.content.iter().find_map(|b| match b {
+        ContentBlock::Image { width, height, .. } => Some((*width, *height)),
+        ContentBlock::Text { .. } => None,
+    })
+}
+
+/// Waits until `selector` shows `needle` (pages here change on timers).
+async fn wait_for_text(lab: &mut Lab, selector: &str, needle: &str) -> String {
+    let mut last = String::new();
+    for _ in 0..40 {
+        last = lab.session().text_of(selector).await.unwrap_or_default();
+        if last.contains(needle) {
+            return last;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{selector} never showed {needle:?}; last: {last:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn same_site_frames_are_read_and_used_like_the_page() {
+    let mut lab = Lab::blank(true).await;
+    let url = lab.server.url("iframes/index.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    lab.ok("wait", json!({ "duration": 1 })).await;
+
+    let page = lab
+        .ok("read_page", json!({ "filter": "all" }))
+        .await
+        .joined_text();
+    // The calculator frame and the promotion frame nested in it.
+    assert!(page.contains("button \"Tính phí\""), "{page}");
+    assert!(page.contains("SHIP15"), "{page}");
+    // The frame from another site is named, with a way forward.
+    assert!(
+        page.contains("Frame from another site, http://localhost:"),
+        "{page}"
+    );
+
+    let text = lab.ok("get_page_text", json!({})).await.joined_text();
+    assert!(text.contains("[Frame \"Khuyến mãi\"]"), "{text}");
+    assert!(text.contains("SHIP15"), "{text}");
+    assert!(text.contains("from another site"), "{text}");
+
+    let to = lab.ref_of("combobox \"Gửi đến\"").await;
+    lab.ok(
+        "form_input",
+        json!({ "target": target(&to), "value": "Đà Nẵng" }),
+    )
+    .await;
+    let w = lab.ref_of("spinbutton \"Khối lượng").await;
+    lab.ok("triple_click", json!({ "target": target(&w) }))
+        .await;
+    lab.ok("type", json!({ "text": "2.4" })).await;
+    lab.click("button \"Tính phí\"").await;
+    let page = lab
+        .ok("read_page", json!({ "filter": "all" }))
+        .await
+        .joined_text();
+    assert!(page.contains("55.000 ₫"), "{page}");
+    let found = lab
+        .ok("find", json!({ "query": "phí vận chuyển" }))
+        .await
+        .joined_text();
+    assert!(found.contains("55.000"), "{found}");
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn coordinate_clicks_reach_frames_from_other_sites() {
+    let mut lab = Lab::blank(true).await;
+    let url = lab.server.url("iframes/fixed.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    lab.ok("wait", json!({ "duration": 1 })).await;
+    let page = lab
+        .ok("read_page", json!({ "filter": "all" }))
+        .await
+        .joined_text();
+    assert!(page.contains("Frame from another site"), "{page}");
+    // The frame's button: frame at (100, 100), button at (12, 120) inside it, 160x32.
+    lab.ok(
+        "left_click",
+        json!({ "target": { "type": "coordinate", "x": 192, "y": 236 } }),
+    )
+    .await;
+    wait_for_text(&mut lab, "#out", "đã mở giờ làm việc").await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn shadow_dom_is_read_and_clicked() {
+    let mut lab = Lab::blank(true).await;
+    let url = lab.server.url("shadow-dom/index.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    let text = lab.ok("get_page_text", json!({})).await.joined_text();
+    assert!(text.contains("Bàn phím cơ K87"), "{text}");
+    assert!(text.contains("890.000"), "{text}");
+
+    let plus = lab.ref_of("\"Tăng số lượng Bàn phím cơ K87\"").await;
+    for _ in 0..2 {
+        lab.ok("left_click", json!({ "target": target(&plus) }))
+            .await;
+    }
+    let page = lab
+        .ok("read_page", json!({ "filter": "interactive" }))
+        .await
+        .joined_text();
+    assert!(
+        page.contains("spinbutton \"Số lượng Bàn phím cơ K87\"") && page.contains("value=\"3\""),
+        "{page}"
+    );
+    lab.click("button \"Thêm vào giỏ\"").await;
+    wait_for_text(&mut lab, "#total", "2.670.000").await;
+
+    // A nested shadow root behind a closed <details>.
+    let specs: Vec<String> = {
+        let page = lab
+            .ok("read_page", json!({ "filter": "all" }))
+            .await
+            .joined_text();
+        page.lines()
+            .filter(|l| l.contains("Thông số kỹ thuật"))
+            .filter_map(|l| find_ref(l, "Thông số"))
+            .collect()
+    };
+    assert_eq!(specs.len(), 3);
+    lab.ok("left_click", json!({ "target": target(&specs[1]) }))
+        .await;
+    let text = lab.ok("get_page_text", json!({})).await.joined_text();
+    assert!(text.contains("1 pin AA"), "{text}");
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn set_of_mark_numbers_match_the_refs() {
+    let features = SessionFeatures {
+        set_of_mark: true,
+        ..SessionFeatures::default()
+    };
+    let mut lab = Lab::blank_with(true, features, None).await;
+    let url = lab.server.url("lab/index.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    let shot = lab.ok("screenshot", json!({})).await;
+    assert_eq!(image_of(&shot), Some((1280, 800)));
+    let text = shot.joined_text();
+    // The legend lists boxes by number; box N is ref_N, so the line repeats the ref.
+    let line = text
+        .lines()
+        .find(|l| l.starts_with('[') && l.contains("\"Hiện kết quả\""))
+        .unwrap_or_else(|| panic!("no legend line for the button:\n{text}"));
+    let n: String = line[1..].chars().take_while(char::is_ascii_digit).collect();
+    let r = lab.ref_of("\"Hiện kết quả\"").await;
+    assert_eq!(r, format!("ref_{n}"), "{line}");
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn large_viewports_are_scaled_and_coordinates_mapped_back() {
+    let mut lab = Lab::blank_with(true, SessionFeatures::default(), Some((1920, 1080))).await;
+    let url = lab.server.url("canvas/index.html?fixed");
+    lab.ok("navigate", json!({ "url": url })).await;
+    let shot = lab.ok("screenshot", json!({})).await;
+    let (w, h) = image_of(&shot).unwrap();
+    assert!(w < 1920 && h < 1080, "{w}x{h}");
+    assert!(u64::from(w) * u64::from(h) <= 1_150_000, "{w}x{h}");
+    assert!(
+        shot.joined_text().contains(&format!("scaled to {w}x{h}")),
+        "{}",
+        shot.joined_text()
+    );
+    // Seat D5: canvas at (700, 500) plus a 1px border; seat centre at (252, 181) inside it.
+    let (cx, cy) = (953.0_f64, 682.0_f64);
+    let to_image = |x: f64, full: f64, img: u32| (x * f64::from(img) / full).round() as i64;
+    let point =
+        json!({ "type": "coordinate", "x": to_image(cx, 1920.0, w), "y": to_image(cy, 1080.0, h) });
+    lab.ok("left_click", json!({ "target": point })).await;
+    lab.click("button \"Giữ ghế đã chọn\"").await;
+    wait_for_text(&mut lab, "#result", "Đã giữ ghế D5").await;
+
+    // Zoom gives a sharper look at a region, in the same image coordinates.
+    let zoom = lab
+        .ok("zoom", json!({ "region": [0, 0, w / 2, h / 2] }))
+        .await;
+    assert!(image_of(&zoom).is_some());
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn vision_modes_turn_screenshots_off_or_on() {
+    let never = SessionFeatures {
+        vision: VisionMode::Never,
+        ..SessionFeatures::default()
+    };
+    let mut lab = Lab::blank_with(true, never, None).await;
+    let url = lab.server.url("lab/index.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    let shot = lab.run("screenshot", json!({})).await;
+    assert!(shot.is_error, "{}", shot.joined_text());
+    assert!(shot.joined_text().contains("turned off"));
+    lab.finish().await;
+
+    let always = SessionFeatures {
+        vision: VisionMode::Always,
+        ..SessionFeatures::default()
+    };
+    let mut lab = Lab::blank_with(true, always, None).await;
+    let url = lab.server.url("lab/index.html");
+    let out = lab.ok("navigate", json!({ "url": url })).await;
+    assert!(
+        image_of(&out).is_some(),
+        "Always mode attaches a screenshot"
+    );
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn page_changes_are_listed_after_actions() {
+    let features = SessionFeatures {
+        page_diff: true,
+        ..SessionFeatures::default()
+    };
+    let mut lab = Lab::blank_with(true, features, None).await;
+    let url = lab.server.url("modals/index.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    lab.ok("read_page", json!({})).await;
+    // Accepting cookies removes the cookie dialog and its buttons.
+    let text = lab.click("button \"Chấp nhận\"").await.joined_text();
+    assert!(text.contains("Page changes:"), "{text}");
+    assert!(text.contains("- dialog \"Cookie\""), "{text}");
+    assert!(text.contains("- button \"Từ chối\""), "{text}");
+    lab.finish().await;
+}
+
+/// Picks elements by fixed rules, in place of a model.
+struct FakeFinder;
+
+#[async_trait]
+impl rp_core::SemanticFind for FakeFinder {
+    async fn pick(&self, query: &str, candidates: &str) -> Result<Vec<String>, String> {
+        if query.contains("fail") {
+            return Err("model unavailable".into());
+        }
+        // The candidate list has one element per line, with its ref; pick the mouse's add button
+        // by its context, plus a made-up ref that must be dropped.
+        let picked = candidates
+            .lines()
+            .filter(|l| l.contains("Thêm vào giỏ"))
+            .filter_map(|l| find_ref(l, "Thêm"))
+            .nth(1)
+            .into_iter()
+            .chain(std::iter::once("ref_9999".to_owned()))
+            .collect();
+        Ok(picked)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn semantic_find_uses_the_model_and_falls_back() {
+    let features = SessionFeatures {
+        finder: Some(Arc::new(FakeFinder)),
+        ..SessionFeatures::default()
+    };
+    let mut lab = Lab::blank_with(true, features, None).await;
+    let url = lab.server.url("shadow-dom/index.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    let found = lab
+        .ok(
+            "find",
+            json!({ "query": "the button that adds the mouse to the cart" }),
+        )
+        .await
+        .joined_text();
+    assert!(found.contains("Thêm vào giỏ"), "{found}");
+    assert!(!found.contains("ref_9999"), "{found}");
+    assert_eq!(
+        found.lines().filter(|l| l.contains("[ref_")).count(),
+        1,
+        "{found}"
+    );
+
+    // The model fails: word matching answers instead.
+    let found = lab
+        .ok("find", json!({ "query": "fail Thêm vào giỏ" }))
+        .await
+        .joined_text();
+    assert!(found.contains("Thêm vào giỏ"), "{found}");
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn fingerprints_follow_what_the_page_shows() {
+    let mut lab = Lab::start(true).await;
+    let a = lab.session().fingerprint().await.unwrap();
+    let b = lab.session().fingerprint().await.unwrap();
+    assert_eq!(a, b);
+    let name = lab.ref_of("\"Họ tên\"").await;
+    lab.ok("left_click", json!({ "target": target(&name) }))
+        .await;
+    lab.ok("type", json!({ "text": "Lan" })).await;
+    let c = lab.session().fingerprint().await.unwrap();
+    assert_ne!(a, c, "typing changes the fingerprint");
+    lab.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn downloads_are_quarantined_and_limited() {
+    let features = SessionFeatures {
+        downloads: DownloadLimits {
+            max_bytes: 1024 * 1024,
+            block_executables: true,
+        },
+        ..SessionFeatures::default()
+    };
+    let mut lab = Lab::blank_with(true, features, None).await;
+    let url = lab.server.url("downloads/index.html?mb=3");
+    lab.ok("navigate", json!({ "url": url })).await;
+
+    // Notes can arrive with the next result.
+    async fn notes_after(lab: &mut Lab, button: &str) -> String {
+        let mut text = lab.click(button).await.joined_text();
+        for _ in 0..4 {
+            if text.contains("download") || text.contains("Download") {
+                break;
+            }
+            text.push_str(
+                &lab.ok("wait", json!({ "duration": 0.5 }))
+                    .await
+                    .joined_text(),
+            );
+        }
+        text
+    }
+
+    let exe = notes_after(&mut lab, "\"Tải bộ cài (cai-dat.exe)\"").await;
+    assert!(exe.contains("\"cai-dat.exe\" was blocked"), "{exe}");
+    let big = notes_after(&mut lab, "\"Tải dữ liệu lớn (du-lieu-lon.dat)\"").await;
+    assert!(big.contains("larger than the 1 MB limit"), "{big}");
+
+    lab.click("\"Tải báo cáo (bao-cao.csv)\"").await;
+    lab.ok("wait", json!({ "duration": 1 })).await;
+    // Only the small report stays, saved under its download id in the quarantine folder.
+    let files: Vec<(String, u64)> = std::fs::read_dir(&lab.downloads.0)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                e.metadata().unwrap().len(),
+            )
+        })
+        .filter(|(n, _)| !n.ends_with(".crdownload"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].1 < 100, "{files:?}");
+    lab.finish().await;
+}
+
+/// Screenshot + resize + JPEG encode on a 1920x1080 window. The plan's threshold is
+/// p95 < 150 ms; it is asserted in release builds only.
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn screenshot_resize_encode_is_fast() {
+    let mut lab = Lab::blank_with(true, SessionFeatures::default(), Some((1920, 1080))).await;
+    let url = lab.server.url("lab/large.html");
+    lab.ok("navigate", json!({ "url": url })).await;
+    lab.ok("screenshot", json!({})).await;
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let t = std::time::Instant::now();
+        let shot = lab.ok("screenshot", json!({})).await;
+        times.push(t.elapsed());
+        assert!(image_of(&shot).is_some());
+    }
+    times.sort();
+    let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+    println!(
+        "screenshot+resize+encode 1920x1080: p50 {:?}, p95 {p95:?}",
+        times[times.len() / 2]
+    );
+    if !cfg!(debug_assertions) {
+        assert!(p95 < std::time::Duration::from_millis(150), "p95 {p95:?}");
+    }
     lab.finish().await;
 }

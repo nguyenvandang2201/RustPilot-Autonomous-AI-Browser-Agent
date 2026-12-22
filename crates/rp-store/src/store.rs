@@ -65,6 +65,7 @@ fn kind_of(e: &TaskEvent) -> &'static str {
         TaskEvent::Observation { .. } => "observation",
         TaskEvent::LlmUsage { .. } => "llm_usage",
         TaskEvent::SystemHint { .. } => "system_hint",
+        TaskEvent::PlanUpdated { .. } => "plan_updated",
         TaskEvent::Paused { .. } => "paused",
         TaskEvent::Resumed { .. } => "resumed",
         TaskEvent::Evaluation { .. } => "evaluation",
@@ -531,6 +532,51 @@ impl Store {
         }))
     }
 
+    /// Deletes the screenshots of one task (`task`), or of every task taken before
+    /// `before_ms`, or both conditions together. A file is removed once no artifact uses its
+    /// content any more. Returns how many screenshots were deleted.
+    pub async fn delete_screenshots(
+        &self,
+        task: Option<TaskId>,
+        before_ms: Option<u64>,
+    ) -> Result<u64> {
+        let rows = sqlx::query(
+            "SELECT id, sha256, path FROM artifacts WHERE kind = 'screenshot' \
+             AND (? IS NULL OR task_id = ?) AND (? IS NULL OR created_ms < ?)",
+        )
+        .bind(task.map(|t| t.to_string()))
+        .bind(task.map(|t| t.to_string()))
+        .bind(before_ms.map(i64_of))
+        .bind(before_ms.map(i64_of))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut n = 0;
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            let sha: String = r.try_get("sha256")?;
+            let rel: String = r.try_get("path")?;
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("UPDATE steps SET screenshot_id = NULL WHERE screenshot_id = ?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM artifacts WHERE id = ?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE sha256 = ?")
+                .bind(&sha)
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            if left == 0 {
+                let _ = tokio::fs::remove_file(self.artifacts.join(rel)).await;
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// Records the screenshot of a step.
     pub async fn set_screenshot(&self, id: TaskId, step: u32, artifact: &str) -> Result<()> {
         sqlx::query(
@@ -575,7 +621,8 @@ fn step_of(e: &TaskEvent) -> Option<u32> {
         | TaskEvent::ActionExecuted { step, .. }
         | TaskEvent::Observation { step, .. }
         | TaskEvent::LlmUsage { step, .. }
-        | TaskEvent::SystemHint { step, .. } => Some(*step),
+        | TaskEvent::SystemHint { step, .. }
+        | TaskEvent::PlanUpdated { step, .. } => Some(*step),
         _ => None,
     }
 }

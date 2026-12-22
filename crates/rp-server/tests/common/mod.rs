@@ -112,6 +112,10 @@ impl Executor for FakeBrowser {
     async fn screenshot(&self) -> Option<Vec<u8>> {
         Some(JPEG.to_vec())
     }
+
+    async fn fingerprint(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[async_trait]
@@ -160,6 +164,8 @@ impl LlmSource for Scripts {
                 max_tokens: 1000,
             },
             judge: None,
+            features: Default::default(),
+            options: Default::default(),
         })
     }
 }

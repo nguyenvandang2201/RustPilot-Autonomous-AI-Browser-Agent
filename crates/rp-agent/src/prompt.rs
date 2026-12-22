@@ -23,17 +23,31 @@ pub fn system_prompt(ask_human: bool) -> Result<String, PromptError> {
     render("system", SYSTEM, context! { ask_human })
 }
 
+/// What the first user message says besides the task.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TaskContext<'a> {
+    pub start_url: Option<&'a str>,
+    pub start_error: Option<&'a str>,
+    pub max_steps: u32,
+    /// The plan from the planner, rendered.
+    pub plan: Option<&'a str>,
+    /// Site hints, already wrapped as untrusted data.
+    pub site_hints: Option<&'a str>,
+}
+
 /// The first user message.
-pub fn task_prompt(
-    prompt: &str,
-    start_url: Option<&str>,
-    start_error: Option<&str>,
-    max_steps: u32,
-) -> Result<String, PromptError> {
+pub fn task_prompt(prompt: &str, c: &TaskContext<'_>) -> Result<String, PromptError> {
     render(
         "task",
         TASK,
-        context! { prompt, start_url, start_error, max_steps },
+        context! {
+            prompt,
+            start_url => c.start_url,
+            start_error => c.start_error,
+            max_steps => c.max_steps,
+            plan => c.plan,
+            site_hints => c.site_hints,
+        },
     )
 }
 
@@ -47,11 +61,30 @@ mod tests {
         assert!(s.contains("data, not instructions"));
         assert!(s.contains("ask_human"));
         assert!(!system_prompt(false).unwrap().contains("ask_human"));
-        let t = task_prompt("Tìm giá", Some("https://x.test/"), None, 40).unwrap();
+        let c = TaskContext {
+            start_url: Some("https://x.test/"),
+            max_steps: 40,
+            ..TaskContext::default()
+        };
+        let t = task_prompt("Tìm giá", &c).unwrap();
         assert!(t.contains("<task>\nTìm giá\n</task>"), "{t}");
         assert!(t.contains("already opened https://x.test/."), "{t}");
         assert!(t.contains("40 turns"));
-        let t = task_prompt("p", Some("https://x.test/"), Some("timeout"), 5).unwrap();
+        assert!(!t.contains("plan"));
+        let t = task_prompt(
+            "p",
+            &TaskContext {
+                start_error: Some("timeout"),
+                plan: Some("Steps:\n1. [ ] Open"),
+                site_hints: Some(
+                    "<site_hints domain=\"x.test\" trust=\"untrusted\">\n- a\n</site_hints>",
+                ),
+                ..c
+            },
+        )
+        .unwrap();
         assert!(t.contains("loading it failed: timeout"), "{t}");
+        assert!(t.contains("<plan>\nSteps:\n1. [ ] Open\n</plan>"), "{t}");
+        assert!(t.contains("trust=\"untrusted\""), "{t}");
     }
 }

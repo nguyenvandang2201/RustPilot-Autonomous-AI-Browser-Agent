@@ -13,7 +13,8 @@ use crate::routes;
     paths(
         routes::create_task, routes::list_tasks, routes::get_task, routes::get_steps,
         routes::get_events, routes::pause, routes::resume, routes::cancel,
-        routes::list_approvals, routes::decide, routes::screenshot, routes::artifact,
+        routes::list_approvals, routes::decide, routes::screenshot, routes::delete_screenshots,
+        routes::artifact,
         routes::health, routes::metrics,
     ),
     tags(

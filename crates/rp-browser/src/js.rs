@@ -87,9 +87,59 @@ pub const FORM_INPUT: &str = r#"function(v) {
 
 /// Visible text of the page, main content first.
 pub const PAGE_TEXT: &str = r#"(() => {
+  // innerText does not enter shadow roots: pages with web components are walked by hand,
+  // along the flat tree (shadow roots instead of hosts' children, slots' assigned nodes).
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT']);
+  const BLOCK = /^(block|flex|grid|list-item|table|table-row|flow-root|table-caption)/;
+  const walk = (n, out) => {
+    if (n.nodeType === 3) { out.push(n.data.replace(/\s+/g, ' ')); return; }
+    if (n.nodeType !== 1 && n.nodeType !== 11) return;
+    let block = false;
+    if (n.nodeType === 1) {
+      if (SKIP.has(n.tagName)) return;
+      const display = getComputedStyle(n).display;
+      if (display === 'none') return;
+      // Slots and other `display: contents` elements have no box of their own.
+      if (display !== 'contents' && n.checkVisibility && !n.checkVisibility()) return;
+      block = BLOCK.test(display);
+    }
+    if (block) out.push('\n');
+    let kids = n.shadowRoot ? n.shadowRoot.childNodes
+      : n.tagName === 'SLOT' ? n.assignedNodes({ flatten: true }) : n.childNodes;
+    if (n.tagName === 'SLOT' && kids.length === 0) kids = n.childNodes;
+    for (const k of kids) walk(k, out);
+    if (block) out.push('\n');
+  };
+  const textOf = (el) => {
+    if (![...el.querySelectorAll('*')].some(e => e.shadowRoot)) return el.innerText;
+    const out = [];
+    walk(el, out);
+    return out.join('').replace(/[ \t]*\n[ \t]*/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  };
   const main = document.querySelector('main, article, [role=main]');
   const pick = main || document.body;
-  return pick ? pick.innerText : '';
+  let text = pick ? textOf(pick) : '';
+  // Frames: same-site ones are read (nested ones too), others are only named.
+  const frames = (doc, depth) => {
+    if (depth > 4) return;
+    for (const f of doc.querySelectorAll('iframe, frame')) {
+      const r = f.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const label = f.title || f.name || f.getAttribute('src') || 'frame';
+      let inner = null;
+      try { inner = f.contentDocument; } catch (e) { inner = null; }
+      if (inner && inner.body) {
+        text += `\n\n[Frame "${label}"]\n` + textOf(inner.body);
+        frames(inner, depth + 1);
+      } else {
+        let site = '';
+        try { site = new URL(f.src, doc.baseURI).origin; } catch (e) {}
+        text += `\n\n[Frame "${label}" from another site${site ? ' (' + site + ')' : ''}: its text cannot be read here; take a screenshot to see it.]`;
+      }
+    }
+  };
+  frames(document, 0);
+  return text;
 })()"#;
 
 /// Resolves once the DOM had no mutations for `quiet` ms, or after `max` ms.
@@ -110,3 +160,18 @@ pub fn dom_stable(quiet_ms: u64, max_ms: u64) -> String {
 }})"#
     )
 }
+
+/// A 32-bit FNV-1a hash of what the page shows: URL, title, scroll position, visible text and
+/// the values of form fields.
+pub const FINGERPRINT: &str = r#"(() => {
+  let s = location.href + '\u0001' + document.title + '\u0001' +
+    Math.round(window.scrollX) + ',' + Math.round(window.scrollY) + '\u0001' +
+    (document.body ? document.body.innerText : '');
+  for (const e of document.querySelectorAll('input, textarea, select')) {
+    s += '\u0001' + ((e.type === 'checkbox' || e.type === 'radio') ? e.checked : e.value);
+  }
+  for (const d of document.querySelectorAll('dialog[open], [aria-modal="true"]')) s += '\u0002' + d.textContent;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h;
+})()"#;

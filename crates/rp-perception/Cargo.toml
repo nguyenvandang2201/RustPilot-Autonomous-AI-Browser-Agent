@@ -9,7 +9,10 @@ repository.workspace = true
 
 [dependencies]
 rp-core.workspace = true
+image.workspace = true
+jpeg-encoder.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]

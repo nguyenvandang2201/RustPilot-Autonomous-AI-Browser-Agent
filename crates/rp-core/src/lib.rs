@@ -7,6 +7,7 @@ pub mod action;
 pub mod event;
 pub mod ids;
 pub mod outcome;
+pub mod plan;
 pub mod ports;
 pub mod task;
 
@@ -14,7 +15,9 @@ pub use action::{BrowserAction, Invocation, ParseError, ReadFilter, ScrollDirect
 pub use event::{EventEnvelope, TaskEvent};
 pub use ids::TaskId;
 pub use outcome::{BrowserState, ContentBlock, StateChange, TabEntry, ToolCall, ToolOutcome};
+pub use plan::{Plan, PlanStatus, PlanStep};
 pub use ports::{
     ActionContext, ApprovalRequest, Approver, Decision, ElementInfo, Human, Policy, RiskLevel,
+    SemanticFind,
 };
 pub use task::{FailureKind, Limits, TaskSpec, TaskStatus};

@@ -72,3 +72,12 @@ pub trait Human: Send + Sync {
     /// Returns the answer, or `None` when nobody can answer (non-interactive run).
     async fn ask(&self, question: &str) -> Option<String>;
 }
+
+/// Semantic `find`: picks the page elements that match a description.
+///
+/// `candidates` has one element per line, each with its reference (`ref_12`); the answer is
+/// the references that match, best first. The browser falls back to word matching on error.
+#[async_trait::async_trait]
+pub trait SemanticFind: Send + Sync {
+    async fn pick(&self, query: &str, candidates: &str) -> Result<Vec<String>, String>;
+}

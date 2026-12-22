@@ -8,6 +8,7 @@
 //! Every `use chromey::...` stays inside this crate.
 
 mod capture;
+mod downloads;
 mod error;
 mod input;
 mod js;
@@ -17,7 +18,10 @@ mod session;
 mod tab;
 mod wait;
 
+pub use downloads::{DownloadLimits, is_executable};
 pub use error::BrowserError;
 pub use launch::{Browser, ChromeConfig, chrome_candidates, find_chrome};
 pub use live::{LiveFrame, LiveView, Mark};
-pub use session::{ApprovalNote, BatchReport, Session, SessionOptions};
+pub use session::{
+    ApprovalNote, BatchReport, Session, SessionFeatures, SessionOptions, VisionMode,
+};

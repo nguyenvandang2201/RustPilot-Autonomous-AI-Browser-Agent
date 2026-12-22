@@ -550,3 +550,154 @@ fn a_large_page_is_processed_quickly() {
         assert!(ms[37] < 20.0, "p95 {:.1} ms", ms[37]);
     }
 }
+
+#[test]
+fn set_of_mark_with_200_boxes_is_fast() {
+    use rp_perception::som::{draw_on_jpeg, marks_for};
+
+    let mut p = Page::new();
+    for i in 0..220 {
+        let (col, row) = (f64::from(i % 10), f64::from(i / 10));
+        p.add(
+            1,
+            "button",
+            &format!("Nút {i}"),
+            Some(rect(col * 128.0 + 4.0, row * 36.0 + 4.0, 110.0, 28.0)),
+        );
+    }
+    let tree = PageTree::build(&p.snap);
+    // A screenshot-like JPEG: gradients and noise compress like a real page.
+    let img = image::RgbImage::from_fn(1280, 800, |x, y| {
+        let n = (x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)) % 64;
+        image::Rgb([(x / 5) as u8, (y / 4) as u8, (200 + n) as u8])
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode_image(&img)
+        .unwrap();
+
+    let mut ms: Vec<f64> = (0..40)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let mut refs = RefRegistry::new();
+            let (marks, legend) = marks_for(&tree, &mut refs);
+            assert_eq!(marks.len(), rp_perception::som::MAX_MARKS);
+            assert_eq!(legend.len(), marks.len());
+            let out = draw_on_jpeg(&jpeg, &marks, Default::default(), 75).unwrap();
+            assert!(out.len() > 10_000);
+            t.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    ms.sort_by(f64::total_cmp);
+    println!(
+        "Set-of-Mark, 200 boxes on 1280x800: p50 {:.1} ms, p95 {:.1} ms",
+        ms[20], ms[37]
+    );
+    if !cfg!(debug_assertions) {
+        assert!(ms[37] < 30.0, "p95 {:.1} ms", ms[37]);
+    }
+}
+
+#[test]
+fn set_of_mark_labels_match_read_page_refs() {
+    use rp_perception::som::marks_for;
+
+    let mut p = Page::new();
+    p.add(1, "button", "Mua ngay", Some(rect(10.0, 10.0, 80.0, 30.0)));
+    p.add(
+        1,
+        "link",
+        "Ngoài màn hình",
+        Some(rect(10.0, 2000.0, 80.0, 30.0)),
+    );
+    p.add(
+        1,
+        "textbox",
+        "Tìm kiếm",
+        Some(rect(100.0, 10.0, 200.0, 30.0)),
+    );
+    let tree = PageTree::build(&p.snap);
+    let mut refs = RefRegistry::new();
+    let page = read_page(&tree, &mut refs, &ReadOptions::default()).unwrap();
+    let (marks, legend) = marks_for(&tree, &mut refs);
+    assert_eq!(marks.len(), 2, "only elements in the viewport get a mark");
+    for (m, line) in marks.iter().zip(&legend) {
+        let r = format!("[ref_{}]", m.label);
+        assert!(page.contains(&r), "{r} in {page}");
+        assert!(line.starts_with(&format!("[{}] ", m.label)));
+    }
+    assert!(legend[0].contains("button \"Mua ngay\""));
+}
+
+#[test]
+fn find_candidates_list_referenced_elements_and_picks_are_checked() {
+    use rp_perception::{candidates, format_picked};
+
+    let mut p = Page::new();
+    p.add(1, "heading", "Giỏ hàng", Some(rect(0.0, 0.0, 300.0, 30.0)));
+    p.add(
+        1,
+        "button",
+        "Thanh toán",
+        Some(rect(0.0, 40.0, 100.0, 30.0)),
+    );
+    p.add(
+        1,
+        "StaticText",
+        "Tổng: 120.000 ₫",
+        Some(rect(0.0, 80.0, 200.0, 20.0)),
+    );
+    p.add(
+        1,
+        "link",
+        "Chính sách",
+        Some(rect(0.0, 3000.0, 100.0, 20.0)),
+    );
+    let tree = PageTree::build(&p.snap);
+    let mut refs = RefRegistry::new();
+    let list = candidates(&tree, &mut refs, 10_000);
+    let lines: Vec<&str> = list.lines().collect();
+    assert_eq!(lines.len(), 3, "{list}");
+    assert!(lines[1].starts_with("button \"Thanh toán\" [ref_"));
+    assert!(lines[2].ends_with("(off screen)"));
+    assert!(
+        !list.contains("Tổng"),
+        "text without a reference is not a candidate"
+    );
+
+    let pay = rp_testkit_find_ref(&list, "Thanh toán");
+    let out = format_picked(
+        &tree,
+        &mut refs,
+        &[
+            pay.clone(),
+            "ref_999".into(),
+            pay.clone(),
+            "nonsense".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        out.lines().count(),
+        1,
+        "unknown and repeated refs are dropped"
+    );
+    assert!(out.contains("Thanh toán"));
+    assert_eq!(format_picked(&tree, &mut refs, &["ref_999".into()]), None);
+
+    // A tight budget keeps interactive elements and headings first.
+    let mut refs = RefRegistry::new();
+    let small = candidates(&tree, &mut refs, 60);
+    assert!(
+        small.contains("heading") || small.contains("button"),
+        "{small}"
+    );
+    assert!(!small.contains("Chính sách") || small.lines().count() <= 2);
+}
+
+fn rp_testkit_find_ref(text: &str, needle: &str) -> String {
+    let line = text.lines().find(|l| l.contains(needle)).unwrap();
+    let start = line.find("[ref_").unwrap() + 1;
+    let end = start + line[start..].find(']').unwrap();
+    line[start..end].to_owned()
+}
