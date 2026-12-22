@@ -17,6 +17,7 @@ rp-browser.workspace = true
 rp-core.workspace = true
 rp-llm.workspace = true
 rp-policy.workspace = true
+rp-server.workspace = true
 rp-testkit.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

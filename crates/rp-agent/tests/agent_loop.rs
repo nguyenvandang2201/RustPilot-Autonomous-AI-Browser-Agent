@@ -129,6 +129,7 @@ fn deps(llm: Arc<ScriptedProvider>, events: Arc<Events>) -> AgentDeps {
         human: None,
         sinks: vec![events],
         trace: None,
+        control: None,
     }
 }
 
@@ -468,4 +469,110 @@ async fn the_trace_is_written_and_redacted() {
         .collect();
     assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn every_sink_gets_redacted_events() {
+    let llm = Arc::new(ScriptedProvider::new(vec![
+        fixed(calls(vec![("type", json!({ "text": "s3cret-pass" }))])),
+        fixed(answer("Done with sk-ant-api03-ABCDEFGHIJKLMNOP.")),
+    ]));
+    let events = Arc::new(Events::default());
+    let mut browser = FakeBrowser {
+        approval_for: Some((
+            "type".into(),
+            "the action enters data into a password field (credentials)".into(),
+            true,
+        )),
+        ..FakeBrowser::default()
+    };
+    let result = run_task(&spec(5), &mut browser, &deps(llm, events.clone())).await;
+    assert_eq!(result.status, TaskStatus::Succeeded);
+    let all = serde_json::to_string(&events.all()).unwrap();
+    assert!(!all.contains("s3cret-pass"), "{all}");
+    assert!(!all.contains("ABCDEFGHIJKLMNOP"), "{all}");
+    assert!(all.contains("[REDACTED]"));
+}
+
+/// Waits until the sink has an event matching `f`.
+async fn wait_for(events: &Events, f: impl Fn(&TaskEvent) -> bool) {
+    for _ in 0..200 {
+        if events.all().iter().any(&f) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no such event in {:?}", events.all());
+}
+
+#[tokio::test]
+async fn a_paused_task_waits_and_resumes() {
+    let control = Arc::new(rp_agent::TaskControl::new());
+    let c = control.clone();
+    let llm = Arc::new(ScriptedProvider::new(vec![
+        step(move |_| {
+            // The user presses pause while the first step runs.
+            c.pause();
+            calls(vec![("read_page", json!({}))])
+        }),
+        fixed(answer("The shirt costs 120.000 ₫.")),
+    ]));
+    let events = Arc::new(Events::default());
+    let mut d = deps(llm, events.clone());
+    d.control = Some(control.clone());
+    let run = tokio::spawn(async move {
+        let mut browser = FakeBrowser::default();
+        run_task(&spec(5), &mut browser, &d).await
+    });
+    wait_for(&events, |e| matches!(e, TaskEvent::Paused { step: 2 })).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!run.is_finished(), "the task went on while paused");
+    assert!(
+        !events
+            .all()
+            .iter()
+            .any(|e| matches!(e, TaskEvent::StepStarted { step: 2 }))
+    );
+    control.resume();
+    let result = run.await.unwrap();
+    assert_eq!(result.status, TaskStatus::Succeeded);
+    let all = events.all();
+    let resumed = all
+        .iter()
+        .position(|e| matches!(e, TaskEvent::Resumed { step: 2 }))
+        .unwrap();
+    let step2 = all
+        .iter()
+        .position(|e| matches!(e, TaskEvent::StepStarted { step: 2 }))
+        .unwrap();
+    assert!(resumed < step2);
+}
+
+#[tokio::test]
+async fn a_cancel_stops_the_task_before_its_next_step() {
+    let control = Arc::new(rp_agent::TaskControl::new());
+    let c = control.clone();
+    let llm = Arc::new(ScriptedProvider::new(vec![
+        step(move |_| {
+            c.cancel();
+            calls(vec![("read_page", json!({}))])
+        }),
+        fixed(answer("never reached")),
+    ]));
+    let events = Arc::new(Events::default());
+    let mut d = deps(llm, events.clone());
+    d.control = Some(control);
+    let mut browser = FakeBrowser::default();
+    let result = run_task(&spec(5), &mut browser, &d).await;
+    assert_eq!(
+        result.status,
+        TaskStatus::Failed {
+            reason: FailureKind::Cancelled
+        }
+    );
+    assert_eq!(result.steps, 1);
+    assert!(matches!(
+        events.all().last(),
+        Some(TaskEvent::TaskFinished { .. })
+    ));
 }

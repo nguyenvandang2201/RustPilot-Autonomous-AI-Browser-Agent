@@ -194,6 +194,7 @@ async fn run_one(
                 vec![trace.clone() as Arc<dyn EventSink>]
             },
             trace: Some(trace.clone()),
+            control: None,
         };
         let r = run_task_with_id(task_id, &spec, &mut session, &deps).await;
         let answer = r.answer.clone().unwrap_or_default();

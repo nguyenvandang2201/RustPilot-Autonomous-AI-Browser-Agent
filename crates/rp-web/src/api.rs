@@ -1,0 +1,105 @@
+//! REST calls to `/api/v1`.
+
+use gloo_net::http::{Request, Response};
+use rp_core::TaskId;
+use rp_protocol::{
+    API_PREFIX, ApprovalDecision, ControlAction, CreateTask, TaskDetail, TaskList, TaskState,
+    TaskSummary,
+};
+use serde::de::DeserializeOwned;
+
+/// The server's `{ "error": … }`, or the status.
+async fn error_of(res: Response) -> String {
+    let status = res.status();
+    match res.json::<serde_json::Value>().await {
+        Ok(v) => v["error"]
+            .as_str()
+            .map_or_else(|| format!("HTTP {status}"), str::to_owned),
+        Err(_) => format!("HTTP {status}"),
+    }
+}
+
+async fn read<T: DeserializeOwned>(res: Result<Response, gloo_net::Error>) -> Result<T, String> {
+    let res = res.map_err(|e| format!("the server cannot be reached ({e})"))?;
+    if !res.ok() {
+        return Err(error_of(res).await);
+    }
+    res.json::<T>().await.map_err(|e| e.to_string())
+}
+
+fn encode(s: &str) -> String {
+    String::from(js_sys::encode_uri_component(s))
+}
+
+pub async fn list_tasks(
+    state: Option<TaskState>,
+    query: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<TaskList, String> {
+    let mut url = format!("{API_PREFIX}/tasks?limit={limit}");
+    if let Some(s) = state {
+        url.push_str(&format!("&status={}", s.as_str()));
+    }
+    if !query.trim().is_empty() {
+        url.push_str(&format!("&q={}", encode(query.trim())));
+    }
+    if let Some(c) = cursor {
+        url.push_str(&format!("&cursor={}", encode(c)));
+    }
+    read(Request::get(&url).send().await).await
+}
+
+pub async fn get_task(id: TaskId) -> Result<TaskDetail, String> {
+    read(
+        Request::get(&format!("{API_PREFIX}/tasks/{id}"))
+            .send()
+            .await,
+    )
+    .await
+}
+
+pub async fn create_task(req: &CreateTask) -> Result<TaskSummary, String> {
+    let req = Request::post(&format!("{API_PREFIX}/tasks"))
+        .json(req)
+        .map_err(|e| e.to_string())?;
+    read(req.send().await).await
+}
+
+pub async fn control(id: TaskId, action: ControlAction) -> Result<(), String> {
+    let verb = match action {
+        ControlAction::Pause => "pause",
+        ControlAction::Resume => "resume",
+        ControlAction::Cancel => "cancel",
+    };
+    read::<TaskSummary>(
+        Request::post(&format!("{API_PREFIX}/tasks/{id}/{verb}"))
+            .send()
+            .await,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn decide(id: TaskId, approval: &str, approve: bool) -> Result<(), String> {
+    let req = Request::post(&format!(
+        "{API_PREFIX}/tasks/{id}/approvals/{}",
+        encode(approval)
+    ))
+    .json(&ApprovalDecision { approve })
+    .map_err(|e| e.to_string())?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("the server cannot be reached ({e})"))?;
+    if res.ok() {
+        Ok(())
+    } else {
+        Err(error_of(res).await)
+    }
+}
+
+/// The address of a step's screenshot.
+pub fn screenshot_url(id: TaskId, step: u32) -> String {
+    format!("{API_PREFIX}/tasks/{id}/steps/{step}/screenshot")
+}

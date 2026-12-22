@@ -99,43 +99,14 @@ pub fn render(checks: &[Check]) -> String {
     s
 }
 
-/// Well-known Chrome/Chromium locations, most specific first.
-fn browser_candidates() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        for base in ["C:\\Program Files", "C:\\Program Files (x86)"] {
-            v.push(PathBuf::from(base).join("Google\\Chrome\\Application\\chrome.exe"));
-        }
-        if let Some(local) = env::var_os("LOCALAPPDATA") {
-            v.push(PathBuf::from(local).join("Google\\Chrome\\Application\\chrome.exe"));
-        }
-    } else if cfg!(target_os = "macos") {
-        v.push(PathBuf::from(
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        ));
-        v.push(PathBuf::from(
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ));
-    } else {
-        for p in [
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/opt/google/chrome/chrome",
-        ] {
-            v.push(PathBuf::from(p));
-        }
-    }
-    v
-}
-
-/// Finds a browser: `RP_CHROME_PATH` wins, then well-known install locations.
+/// Finds a browser the way the agent does (`rp_browser::find_chrome`): `RP_CHROME_PATH`
+/// wins, then the install locations of `rp_browser::chrome_candidates`.
 pub fn check_browser(
     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Check {
-    if let Some(p) = var("RP_CHROME_PATH") {
+    // An empty value counts as unset, as in `find_chrome`.
+    if let Some(p) = var("RP_CHROME_PATH").filter(|p| !p.to_string_lossy().trim().is_empty()) {
         let path = PathBuf::from(p);
         return if exists(&path) {
             Check::new(
@@ -154,7 +125,10 @@ pub fn check_browser(
             )
         };
     }
-    match browser_candidates().into_iter().find(|p| exists(p)) {
+    match rp_browser::chrome_candidates()
+        .into_iter()
+        .find(|p| exists(p))
+    {
         Some(p) => Check::new("browser", Status::Ok, p.display().to_string()),
         None => Check::new(
             "browser",

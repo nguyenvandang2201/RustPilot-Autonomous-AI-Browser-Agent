@@ -11,6 +11,10 @@
 /runs/
 /artifacts/
 /spikes/cdp/out/
+/rustpilot-data/
+
+# The web UI built by trunk
+/crates/rp-web/dist/
 
 # Editors / OS
 .idea/

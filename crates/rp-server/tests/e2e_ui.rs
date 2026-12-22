@@ -1,0 +1,465 @@
+//! The web UI end to end: the server runs tasks in a real Chrome with a scripted model,
+//! and a second Chrome (driven by `rp-browser`, the agent's own browser layer) uses the UI
+//! as a person would. Needs Chrome and the built UI:
+//!
+//! ```sh
+//! (cd crates/rp-web && trunk build --release)
+//! RP_CHROME_PATH=/path/to/chrome RP_CHROME_NO_SANDBOX=1 \
+//!   cargo nextest run -p rp-server --test e2e_ui --run-ignored only
+//! ```
+//!
+//! `RP_WEB_DIST` points to another build of the UI; with `RP_UI_SHOTS=<folder>` the test
+//! saves screenshots of the pages it visits there.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::http::Method;
+use common::{TempDir, TestServer, call, listen, wait_state};
+use futures::{SinkExt as _, StreamExt as _};
+use rp_browser::{Browser, ChromeConfig, Session, SessionOptions};
+use rp_core::{ApprovalRequest, Approver, ToolCall};
+use rp_llm::ModelSettings;
+use rp_policy::{PolicyConfig, RulePolicy};
+use rp_server::{ChromeSource, LlmChoice, LlmSource, Server, ServerConfig};
+use rp_testkit::scripted::{ScriptedProvider, Step, answer, calls, find_ref, fixed};
+use rp_testkit::{FixtureServer, fixtures_dir};
+use serde_json::{Value, json};
+
+/// Each new task gets the next script.
+struct Scripts(Mutex<VecDeque<Vec<Step>>>);
+
+impl LlmSource for Scripts {
+    fn choose(&self, _profile: &str) -> Result<LlmChoice, String> {
+        let steps = self.0.lock().unwrap().pop_front().ok_or("no script left")?;
+        Ok(LlmChoice {
+            provider: Arc::new(ScriptedProvider::new(steps)),
+            actor: ModelSettings {
+                model: "scripted".into(),
+                effort: None,
+                max_tokens: 1000,
+            },
+            judge: None,
+        })
+    }
+}
+
+struct Refuse;
+
+#[async_trait::async_trait]
+impl Approver for Refuse {
+    async fn approve(&self, _: &ApprovalRequest) -> bool {
+        false
+    }
+}
+
+fn chrome() -> ChromeConfig {
+    ChromeConfig {
+        no_sandbox: std::env::var_os("RP_CHROME_NO_SANDBOX").is_some(),
+        ..ChromeConfig::default()
+    }
+}
+
+fn web_dist() -> PathBuf {
+    let dir = std::env::var_os("RP_WEB_DIST").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rp-web/dist"),
+        PathBuf::from,
+    );
+    assert!(
+        dir.join("index.html").is_file(),
+        "the UI is not built: run `trunk build --release` in crates/rp-web (or set RP_WEB_DIST)"
+    );
+    dir
+}
+
+async fn server(data: &std::path::Path, scripts: Vec<Vec<Step>>) -> TestServer {
+    server_with(data, scripts, 2, Some(web_dist())).await
+}
+
+async fn server_with(
+    data: &std::path::Path,
+    scripts: Vec<Vec<Step>>,
+    parallel: usize,
+    web_dir: Option<PathBuf>,
+) -> TestServer {
+    let mut config = ServerConfig::new(data.to_path_buf());
+    config.web_dir = web_dir;
+    config.max_parallel = parallel;
+    let server = Server::start(
+        config,
+        Arc::new(Scripts(Mutex::new(scripts.into()))),
+        Arc::new(ChromeSource::new(chrome())),
+    )
+    .await
+    .unwrap();
+    let app = server.router();
+    TestServer { server, app }
+}
+
+/// The person's browser.
+struct Viewer {
+    browser: Option<Browser>,
+    session: Option<Session>,
+    next: u32,
+}
+
+impl Viewer {
+    async fn open(dir: &std::path::Path) -> Self {
+        let browser = Browser::launch(&chrome()).await.unwrap();
+        let session = browser
+            .new_session(SessionOptions {
+                policy: Arc::new(RulePolicy::new(PolicyConfig::load("test").unwrap())),
+                approver: Arc::new(Refuse),
+                download_dir: dir.join("viewer-downloads"),
+            })
+            .await
+            .unwrap();
+        Self {
+            browser: Some(browser),
+            session: Some(session),
+            next: 0,
+        }
+    }
+
+    fn session(&mut self) -> &mut Session {
+        self.session.as_mut().unwrap()
+    }
+
+    async fn run(&mut self, name: &str, input: Value) -> String {
+        self.next += 1;
+        let call = ToolCall {
+            id: format!("toolu_v{}", self.next),
+            name: name.to_owned(),
+            input: input.clone(),
+            toolset: Some("browser".to_owned()),
+        };
+        let mut approvals = Vec::new();
+        let out = self.session().execute(&call, &mut approvals).await;
+        assert!(!out.is_error, "{name} {input}: {}", out.joined_text());
+        out.joined_text()
+    }
+
+    async fn goto(&mut self, url: &str) {
+        self.run("navigate", json!({ "url": url })).await;
+    }
+
+    /// Waits until `selector` matches and its text satisfies `ok`.
+    async fn wait_text(&mut self, selector: &str, what: &str, ok: impl Fn(&str) -> bool) -> String {
+        let start = Instant::now();
+        loop {
+            if let Some(t) = self.session().text_of(selector).await
+                && ok(&t)
+            {
+                return t;
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                self.shot("timeout").await;
+                panic!(
+                    "timed out waiting for {what} ({selector}): {:?}; the page: {:?}",
+                    self.session().text_of(selector).await,
+                    self.session().text_of("main").await
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Saves a screenshot as `<RP_UI_SHOTS>/<name>.jpg` when that variable is set.
+    async fn shot(&mut self, name: &str) {
+        let Some(dir) = std::env::var_os("RP_UI_SHOTS") else {
+            return;
+        };
+        if let Some(jpeg) = self.session().trace_screenshot().await {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(PathBuf::from(dir).join(format!("{name}.jpg")), jpeg).unwrap();
+        }
+    }
+
+    async fn close(mut self) {
+        if let Some(s) = self.session.take() {
+            s.close().await;
+        }
+        if let Some(b) = self.browser.take() {
+            b.shutdown().await;
+        }
+    }
+}
+
+fn wait_a_moment() -> Step {
+    fixed(calls(vec![("wait", json!({ "duration": 1.0 }))]))
+}
+
+/// Seconds the slow task waits before it finds what it looks for.
+const WAITS: usize = 10;
+/// Its steps: the waits, `find`, one more wait, the answer.
+const SLOW_STEPS: usize = WAITS + 3;
+
+fn slow_task() -> Vec<Step> {
+    let mut steps: Vec<Step> = (0..WAITS).map(|_| wait_a_moment()).collect();
+    steps.push(fixed(calls(vec![(
+        "find",
+        json!({ "query": "Mũ lưỡi trai" }),
+    )])));
+    steps.push(wait_a_moment());
+    steps.push(fixed(answer("Mũ lưỡi trai có trong cửa hàng.")));
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Chrome (RP_CHROME_PATH) and the built UI (trunk build)"]
+async fn the_ui_creates_follows_and_replays_tasks() {
+    let dir = TempDir::new();
+    let site = FixtureServer::start(fixtures_dir()).await.unwrap();
+    let scripts = vec![
+        // Created from the form: it answers at once.
+        vec![fixed(answer("Xin chào từ RustPilot."))],
+        // Created through the API on a fixture page: slow enough to watch live (opening a
+        // page that streams can take the viewer a few seconds).
+        slow_task(),
+    ];
+    let s = listen(server(dir.path(), scripts).await).await;
+    let base = format!("http://{}", s.addr);
+    let mut viewer = Viewer::open(dir.path()).await;
+
+    // 1. A task from the New task form.
+    viewer.goto(&format!("{base}/new")).await;
+    viewer
+        .wait_text("button[type=submit]", "the form", |t| t == "Start")
+        .await;
+    viewer.shot("1-new-task").await;
+    let form = viewer
+        .run("read_page", json!({ "filter": "interactive" }))
+        .await;
+    let prompt = find_ref(&form, "textbox \"What should the agent do?\"")
+        .unwrap_or_else(|| panic!("no prompt box in {form}"));
+    viewer
+        .run(
+            "form_input",
+            json!({ "target": { "type": "ref", "ref": prompt }, "value": "Nói xin chào." }),
+        )
+        .await;
+    let start = find_ref(&form, "button \"Start\"").unwrap();
+    viewer
+        .run(
+            "left_click",
+            json!({ "target": { "type": "ref", "ref": start } }),
+        )
+        .await;
+    let answer_box = viewer
+        .wait_text(".result.ok", "the answer", |t| {
+            t.contains("Xin chào từ RustPilot.")
+        })
+        .await;
+    assert!(answer_box.starts_with("Answer"), "{answer_box}");
+    let (url, _) = viewer.session().active_page().await.unwrap();
+    assert!(
+        url.contains("/tasks/"),
+        "the form opened the task's page: {url}"
+    );
+    viewer.shot("2-answered").await;
+
+    // 2. A running task: the live view shows pictures from the agent's browser.
+    let (_, task) = call(
+        &s.app,
+        Method::POST,
+        "/api/v1/tasks",
+        Some(json!({
+            "prompt": "Tìm mũ lưỡi trai.",
+            "start_url": site.url("shop/index.html"),
+            "policy_profile": "test",
+        })),
+    )
+    .await;
+    let id = task["id"].as_str().unwrap().to_owned();
+    // The socket itself sends pictures of the real browser.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", s.addr))
+        .await
+        .unwrap();
+    let sub = json!({ "type": "subscribe", "task_id": id, "after_seq": 0 }).to_string();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(sub.into()))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let picture = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Binary(b) = m {
+                return Some(b.len());
+            }
+        }
+        None
+    })
+    .await;
+    println!(
+        "first picture over the socket after {:?}: {picture:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(picture, Ok(Some(n)) if n > 16),
+        "no picture over the socket"
+    );
+    drop(ws);
+    viewer.goto(&format!("{base}/tasks/{id}")).await;
+    viewer
+        .wait_text(".frame img[src^='blob:']", "a live picture", |_| true)
+        .await;
+    viewer
+        .wait_text(".badge", "the running state", |t| t == "Running")
+        .await;
+    viewer
+        .wait_text(".timeline", "a step", |t| t.contains("Step 2"))
+        .await;
+    viewer.shot("3-live").await;
+    let timeline = viewer
+        .wait_text(".timeline", "the search", |t| t.contains("find"))
+        .await;
+    assert!(timeline.contains("Step 1"), "{timeline}");
+    viewer
+        .wait_text(".result.ok", "the answer", |t| {
+            t.contains("Mũ lưỡi trai có trong cửa hàng.")
+        })
+        .await;
+    wait_state(&s.app, &id, "succeeded").await;
+
+    // 3. Opened again, the page shows the whole timeline and the stored pictures.
+    viewer.goto(&format!("{base}/tasks/{id}")).await;
+    let timeline = viewer
+        .wait_text(".timeline", "the replayed timeline", |t| {
+            t.contains(&format!("Step {SLOW_STEPS}"))
+        })
+        .await;
+    for n in 1..=SLOW_STEPS {
+        assert!(
+            timeline.contains(&format!("Step {n}")),
+            "step {n} in {timeline}"
+        );
+    }
+    viewer
+        .wait_text(".frame img[src*='/screenshot']", "a stored picture", |_| {
+            true
+        })
+        .await;
+    viewer.shot("4-replay").await;
+
+    // 4. After a restart the history is still there.
+    s.stop().await;
+    let s = listen(server(dir.path(), Vec::new()).await).await;
+    let base = format!("http://{}", s.addr);
+    viewer.goto(&format!("{base}/tasks/{id}")).await;
+    let timeline = viewer
+        .wait_text(".timeline", "the timeline after a restart", |t| {
+            t.contains(&format!("Step {SLOW_STEPS}"))
+        })
+        .await;
+    assert!(timeline.contains("Step 1"));
+    viewer
+        .wait_text(".frame img[src*='/screenshot']", "a stored picture", |_| {
+            true
+        })
+        .await;
+    viewer.goto(&format!("{base}/history")).await;
+    viewer
+        .wait_text(".task-list", "both tasks in the history", |t| {
+            t.contains("Tìm mũ lưỡi trai.") && t.contains("Nói xin chào.")
+        })
+        .await;
+    viewer.shot("5-history").await;
+    viewer.goto(&base).await;
+    viewer
+        .wait_text(".task-list", "the dashboard", |t| {
+            t.contains("Nói xin chào.")
+        })
+        .await;
+    viewer.shot("6-dashboard").await;
+
+    viewer.close().await;
+    s.stop().await;
+}
+
+/// Five tasks at once share one Chrome, each in its own context with its own live view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn five_tasks_run_at_once_in_one_chrome_each_with_its_own_live_view() {
+    let dir = TempDir::new();
+    let site = FixtureServer::start(fixtures_dir()).await.unwrap();
+    let pages = [
+        "shop/index.html",
+        "lab/index.html",
+        "forms/index.html",
+        "tables/index.html",
+        "lab/animation.html",
+    ];
+    let scripts = pages
+        .iter()
+        .map(|_| {
+            let mut s: Vec<Step> = (0..4).map(|_| wait_a_moment()).collect();
+            s.push(fixed(answer("Xong.")));
+            s
+        })
+        .collect();
+    let s = listen(server_with(dir.path(), scripts, 5, None).await).await;
+    let mut ids = Vec::new();
+    for page in pages {
+        let (status, task) = call(
+            &s.app,
+            Method::POST,
+            "/api/v1/tasks",
+            Some(json!({
+                "prompt": format!("Xem {page}."),
+                "start_url": site.url(page),
+                "policy_profile": "test",
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED, "{task}");
+        ids.push(
+            task["id"]
+                .as_str()
+                .unwrap()
+                .parse::<rp_core::TaskId>()
+                .unwrap(),
+        );
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", s.addr))
+        .await
+        .unwrap();
+    for id in &ids {
+        let sub = json!({ "type": "subscribe", "task_id": id, "after_seq": 0 }).to_string();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(sub.into()))
+            .await
+            .unwrap();
+    }
+    let mut most_running = 0;
+    let mut pictures = std::collections::HashMap::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pictures.len() < ids.len() || most_running < 5 {
+        assert!(
+            Instant::now() < deadline,
+            "pictures from {} of 5 tasks, at most {most_running} running at once",
+            pictures.len()
+        );
+        let (_, health) = call(&s.app, Method::GET, "/api/v1/health", None).await;
+        most_running = most_running.max(health["running"].as_u64().unwrap_or(0));
+        if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        {
+            let (id, jpeg) = rp_protocol::decode_frame(&b).unwrap();
+            assert!(ids.contains(&id) && jpeg.starts_with(&[0xFF, 0xD8]));
+            *pictures.entry(id).or_insert(0) += 1;
+        }
+    }
+    println!(
+        "pictures per task: {:?}",
+        pictures.values().collect::<Vec<_>>()
+    );
+    for id in &ids {
+        wait_state(&s.app, &id.to_string(), "succeeded").await;
+    }
+    s.stop().await;
+}

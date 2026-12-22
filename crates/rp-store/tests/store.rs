@@ -1,0 +1,320 @@
+//! The store on an in-memory database: tasks, events, the step projection, artifacts.
+
+// Test helpers may unwrap like the tests themselves (clippy.toml only covers #[test] fns).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::Instant;
+
+use proptest::prelude::*;
+use rp_core::{EventEnvelope, FailureKind, Limits, TaskEvent, TaskId, TaskSpec, TaskStatus};
+use rp_protocol::TaskState;
+use rp_store::Store;
+use serde_json::json;
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("rp-store-{name}-{}", TaskId::new()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn store() -> (Store, std::path::PathBuf) {
+    let dir = temp_dir("mem");
+    (
+        Store::open_in_memory(dir.join("artifacts")).await.unwrap(),
+        dir,
+    )
+}
+
+fn spec(prompt: &str) -> TaskSpec {
+    TaskSpec {
+        prompt: prompt.into(),
+        start_url: None,
+        limits: Limits::default(),
+        policy_profile: "default".into(),
+        model_profile: "default".into(),
+    }
+}
+
+fn env(task: TaskId, seq: u64, event: TaskEvent) -> EventEnvelope {
+    EventEnvelope {
+        task_id: task,
+        seq,
+        ts_ms: 1_000 + seq,
+        event,
+    }
+}
+
+fn run_events(task: TaskId) -> Vec<EventEnvelope> {
+    let events = vec![
+        TaskEvent::TaskStarted { spec: spec("p") },
+        TaskEvent::StepStarted { step: 1 },
+        TaskEvent::LlmUsage {
+            step: 1,
+            input: 100,
+            cache_read: 0,
+            cache_write: 0,
+            output: 10,
+            cost_usd: 0.5,
+        },
+        TaskEvent::ActionProposed {
+            step: 1,
+            call_id: "c1".into(),
+            name: "read_page".into(),
+            input: json!({}),
+        },
+        TaskEvent::ActionExecuted {
+            step: 1,
+            call_id: "c1".into(),
+            is_error: false,
+            summary: "heading".into(),
+            duration_ms: 5,
+        },
+        TaskEvent::Observation {
+            step: 1,
+            url: "https://shop.test/".into(),
+            title: "Shop".into(),
+            screenshot: Some("screenshots/step_001.jpg".into()),
+        },
+        TaskEvent::Paused { step: 2 },
+        TaskEvent::Resumed { step: 2 },
+        TaskEvent::StepStarted { step: 2 },
+        TaskEvent::LlmUsage {
+            step: 2,
+            input: 50,
+            cache_read: 0,
+            cache_write: 0,
+            output: 5,
+            cost_usd: 0.25,
+        },
+        TaskEvent::TaskFinished {
+            status: TaskStatus::Succeeded,
+            answer: Some("120.000 ₫".into()),
+            steps: 2,
+            cost_usd: 0.75,
+        },
+    ];
+    events
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| env(task, i as u64 + 1, e))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_run_is_stored_and_projected() {
+    let (s, _dir) = store().await;
+    let id = TaskId::new();
+    s.create_task(id, &spec("Tìm giá áo"), 1).await.unwrap();
+    assert_eq!(
+        s.task(id).await.unwrap().unwrap().0.state,
+        TaskState::Queued
+    );
+
+    let events = run_events(id);
+    // Written in two batches, one event twice: duplicates are ignored.
+    s.append_events(&events[..7]).await.unwrap();
+    assert_eq!(
+        s.task(id).await.unwrap().unwrap().0.state,
+        TaskState::Paused
+    );
+    s.append_events(&events[6..]).await.unwrap();
+
+    let (t, spec_back, last_seq) = s.task(id).await.unwrap().unwrap();
+    assert_eq!(spec_back.prompt, "Tìm giá áo");
+    assert_eq!(t.state, TaskState::Succeeded);
+    assert_eq!(t.answer.as_deref(), Some("120.000 ₫"));
+    assert_eq!((t.steps, t.tokens_in, t.tokens_out), (2, 150, 15));
+    assert!((t.cost_usd - 0.75).abs() < 1e-9);
+    assert_eq!(t.started_ms, Some(1_001));
+    assert_eq!(last_seq, events.len() as u64);
+
+    let steps = s.steps(id).await.unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].url.as_deref(), Some("https://shop.test/"));
+    assert_eq!(steps[0].actions[0].is_error, Some(false));
+    assert!(steps[0].screenshot);
+
+    let all = s.events(id, 0, 1000).await.unwrap();
+    assert_eq!(all, events);
+    let tail = s.events(id, 9, 1000).await.unwrap();
+    assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), [10, 11]);
+}
+
+#[tokio::test]
+async fn cancelled_and_interrupted_tasks_end_up_final() {
+    let (s, _dir) = store().await;
+    let a = TaskId::new();
+    let b = TaskId::new();
+    s.create_task(a, &spec("a"), 1).await.unwrap();
+    s.create_task(b, &spec("b"), 2).await.unwrap();
+    s.append_events(&[env(
+        a,
+        1,
+        TaskEvent::TaskFinished {
+            status: TaskStatus::Failed {
+                reason: FailureKind::Cancelled,
+            },
+            answer: None,
+            steps: 0,
+            cost_usd: 0.0,
+        },
+    )])
+    .await
+    .unwrap();
+    assert_eq!(
+        s.task(a).await.unwrap().unwrap().0.state,
+        TaskState::Cancelled
+    );
+
+    let failed = s.fail_unfinished("the server restarted", 9).await.unwrap();
+    assert_eq!(failed, [b]);
+    let t = s.task(b).await.unwrap().unwrap().0;
+    assert_eq!(t.state, TaskState::Failed);
+    assert_eq!(t.finished_ms, Some(9));
+    assert!(matches!(t.failure, Some(FailureKind::Interrupted { .. })));
+}
+
+#[tokio::test]
+async fn lists_page_and_filter() {
+    let (s, _dir) = store().await;
+    let mut ids = Vec::new();
+    for i in 0..7 {
+        let id = TaskId::new();
+        s.create_task(id, &spec(&format!("Task {i} shop")), i)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    s.append_events(&[env(ids[3], 1, TaskEvent::TaskStarted { spec: spec("x") })])
+        .await
+        .unwrap();
+
+    let p1 = s.list_tasks(None, None, None, 3).await.unwrap();
+    assert_eq!(p1.tasks[0].id, ids[6], "newest first");
+    let p2 = s
+        .list_tasks(None, None, p1.next_cursor.as_deref(), 3)
+        .await
+        .unwrap();
+    let p3 = s
+        .list_tasks(None, None, p2.next_cursor.as_deref(), 3)
+        .await
+        .unwrap();
+    assert_eq!(p3.tasks.len(), 1);
+    assert!(p3.next_cursor.is_none());
+
+    let running = s
+        .list_tasks(Some(TaskState::Running), None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(running.tasks.len(), 1);
+    let found = s.list_tasks(None, Some("TASK 5"), None, 10).await.unwrap();
+    assert_eq!(found.tasks.len(), 1);
+    assert_eq!(s.count_by_state().await.unwrap()["queued"], 6);
+}
+
+#[tokio::test]
+async fn artifacts_are_content_addressed_and_survive_a_restart() {
+    let dir = temp_dir("file");
+    let id = TaskId::new();
+    let jpeg = b"\xFF\xD8fake jpeg\xFF\xD9";
+    let artifact = {
+        let s = Store::open(&dir).await.unwrap();
+        s.create_task(id, &spec("p"), 1).await.unwrap();
+        let a1 = s
+            .put_artifact(Some(id), "screenshot", "image/jpeg", jpeg)
+            .await
+            .unwrap();
+        let a2 = s
+            .put_artifact(Some(id), "screenshot", "image/jpeg", jpeg)
+            .await
+            .unwrap();
+        assert_ne!(a1, a2);
+        let (f1, f2) = (
+            s.artifact(&a1).await.unwrap().unwrap(),
+            s.artifact(&a2).await.unwrap().unwrap(),
+        );
+        assert_eq!(f1.path, f2.path, "the same bytes are stored once");
+        s.set_screenshot(id, 1, &a1).await.unwrap();
+        s.append_events(&run_events(id)).await.unwrap();
+        s.close().await;
+        a1
+    };
+    // A new process sees the task, its steps and the file.
+    let s = Store::open(&dir).await.unwrap();
+    assert_eq!(
+        s.task(id).await.unwrap().unwrap().0.state,
+        TaskState::Succeeded
+    );
+    let shot = s.screenshot(id, 1).await.unwrap().unwrap();
+    assert_eq!(shot.id, artifact);
+    assert_eq!(std::fs::read(&shot.path).unwrap(), jpeg);
+    assert_eq!(s.steps(id).await.unwrap()[0].title.as_deref(), Some("Shop"));
+    assert!(s.artifact("../../etc/passwd").await.unwrap().is_none());
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan, Phase 2: at least 2,000 events per second in batches (WAL on disk).
+#[tokio::test]
+async fn batched_writes_are_fast() {
+    let dir = temp_dir("speed");
+    let s = Store::open(&dir).await.unwrap();
+    let id = TaskId::new();
+    s.create_task(id, &spec("p"), 1).await.unwrap();
+    let events: Vec<_> = (1..=10_000u64)
+        .map(|seq| {
+            env(
+                id,
+                seq,
+                TaskEvent::Thought {
+                    step: u32::try_from(seq / 10 + 1).unwrap(),
+                    text: "Một ý nghĩ ngắn của model.".into(),
+                },
+            )
+        })
+        .collect();
+    let started = Instant::now();
+    for batch in events.chunks(100) {
+        s.append_events(batch).await.unwrap();
+    }
+    let rate = 10_000.0 / started.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let back = s.events(id, 9_000, 1_000).await.unwrap();
+    let replay_ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!("{rate:.0} events/s; replay of 1,000 events: {replay_ms:.1} ms");
+    assert_eq!(back.len(), 1_000);
+    if !cfg!(debug_assertions) {
+        assert!(rate >= 2_000.0, "{rate:.0} events/s");
+        assert!(replay_ms < 500.0);
+    }
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Any batching of N events reads back as the same N events in order.
+    #[test]
+    fn events_read_back_in_order(n in 1usize..200, cuts in prop::collection::vec(1usize..50, 0..10)) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (s, _dir) = store().await;
+            let id = TaskId::new();
+            s.create_task(id, &spec("p"), 1).await.unwrap();
+            let events: Vec<_> = (1..=n as u64)
+                .map(|seq| env(id, seq, TaskEvent::SystemHint { step: 1, text: format!("note {seq}") }))
+                .collect();
+            let mut rest = &events[..];
+            for c in cuts.iter().chain(std::iter::repeat(&7)) {
+                if rest.is_empty() { break; }
+                let (batch, tail) = rest.split_at((*c).min(rest.len()));
+                s.append_events(batch).await.unwrap();
+                rest = tail;
+            }
+            let back = s.events(id, 0, 10_000).await.unwrap();
+            prop_assert_eq!(back, events);
+            Ok(())
+        })?;
+    }
+}

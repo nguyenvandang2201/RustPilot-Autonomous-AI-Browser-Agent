@@ -102,6 +102,7 @@ impl Env {
             human: None,
             sinks: vec![trace.clone()],
             trace: Some(trace.clone()),
+            control: None,
         };
         let r = run_task_with_id(task_id, &spec, self.session.as_mut().unwrap(), &deps).await;
         (r.status, r.answer, trace.dir().to_owned())

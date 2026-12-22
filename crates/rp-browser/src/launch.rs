@@ -47,28 +47,50 @@ pub fn find_chrome() -> Option<PathBuf> {
         let path = PathBuf::from(p);
         return path.exists().then_some(path);
     }
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &[
+    chrome_candidates().into_iter().find(|p| p.exists())
+}
+
+/// The usual install locations of Chrome (and Chromium-based browsers) on this OS, most
+/// specific first.
+#[must_use]
+pub fn chrome_candidates() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "windows") {
+        for p in [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ] {
+            v.push(PathBuf::from(p));
+        }
+        // A per-user install.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            v.push(PathBuf::from(local).join(r"Google\Chrome\Application\chrome.exe"));
+        }
+        for p in [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        ]
+        ] {
+            v.push(PathBuf::from(p));
+        }
     } else if cfg!(target_os = "macos") {
-        &[
+        for p in [
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ]
+        ] {
+            v.push(PathBuf::from(p));
+        }
     } else {
-        &[
+        for p in [
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/opt/google/chrome/chrome",
-        ]
-    };
-    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+        ] {
+            v.push(PathBuf::from(p));
+        }
+    }
+    v
 }
 
 /// A running Chrome with its own throwaway profile.

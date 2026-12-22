@@ -4,6 +4,8 @@
 - **Nhánh:** `phase-1`
 - **Phạm vi:** IMPLEMENTATION_PLAN.md mục 9, Phase 1
 
+> **Cập nhật 2026-12-22:** PR #2 đã được merge vào `main`; cả 6 job CI đều xanh, gồm `test (windows-latest)`. Hai tỷ lệ thành công vẫn chưa đo (mục 5).
+
 Phần code đã xong và chạy được với Chrome thật. **Hai tỷ lệ thành công (≥ 80% fixture, ≥ 50% site thật) chưa đo được**, vì máy phát triển không có credential của model. Phase 1 chỉ được coi là qua cổng khi chủ repo chạy hai lệnh ở mục 5.
 
 ## 1. Tiêu chí nghiệm thu
@@ -17,7 +19,7 @@ Phần code đã xong và chạy được với Chrome thật. **Hai tỷ lệ t
 | Mọi hành động khớp từ khoá nhạy cảm đều hỏi xác nhận (15 trường hợp) | **Đạt** | Test `sensitive_actions_require_approval` trong `rp-policy`. |
 | Trace đủ để đọc lại từng bước | **Đạt** | `events.jsonl`, `transcript.json`, ảnh từng bước; mật khẩu và key được che, có test. |
 
-Kiểm tra tại máy (WSL Ubuntu 24.04): fmt và clippy sạch; 75 test thường và 23 test cần Chrome đều qua; `cargo deny` và `cargo audit` sạch; `cargo check` cho Windows (`x86_64-pc-windows-gnu`) sạch. Test chưa được chạy trên Windows; job CI `test (windows-latest)` sẽ xác nhận.
+Kiểm tra tại máy (WSL Ubuntu 24.04): fmt và clippy sạch; 75 test thường và 23 test cần Chrome đều qua; `cargo deny` và `cargo audit` sạch; `cargo check` cho Windows (`x86_64-pc-windows-gnu`) sạch. Trên Windows, job CI `test (windows-latest)` của PR #2 đã chạy và qua.
 
 Độ phủ theo dòng: `rp-core` 86%, `rp-perception` 92%, `rp-policy` 90% (yêu cầu ≥ 80%).
 
@@ -81,4 +83,4 @@ Môi trường: WSL2 Ubuntu 24.04, 16 nhân, 12 GB RAM, Chrome for Testing 159 h
 | Nhận xét của judge | Gửi dưới dạng tin nhắn user, có tiền tố `[RustPilot]` | API không cho đặt tin nhắn system ngay sau lượt của model |
 | Lệnh `eval` ở Phase 3 | Làm bản tối giản ngay | Cần để đo tiêu chí nghiệm thu của Phase 1 |
 
-`doctor` vẫn dùng danh sách đường dẫn Chrome riêng, chưa dùng chung với `rp-browser`.
+Từ Phase 2, `doctor` tìm Chrome bằng cùng danh sách đường dẫn với agent (`rp_browser::chrome_candidates`).

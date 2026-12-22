@@ -39,6 +39,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::error::BrowserError;
+use crate::live::{Live, LiveView, Mark};
 use crate::tab::Tab;
 use crate::{capture, input, js, wait};
 
@@ -93,6 +94,8 @@ pub struct Session {
     downloads: Arc<std::sync::Mutex<Vec<StateChange>>>,
     frames: Arc<std::sync::Mutex<HashSet<String>>>,
     download_task: tokio::task::JoinHandle<()>,
+    /// Set once someone asked for the live view.
+    live: Option<Live>,
 }
 
 impl Drop for Session {
@@ -187,6 +190,7 @@ impl Session {
             downloads,
             frames,
             download_task,
+            live: None,
         };
         session.open_tab("about:blank").await?;
         Ok(session)
@@ -277,6 +281,50 @@ impl Session {
             .ok()?
     }
 
+    /// Starts the live view (a screencast of whichever tab is active) and returns a viewer.
+    /// Further calls return more viewers of the same stream.
+    pub async fn live_view(&mut self) -> LiveView {
+        let live = self.live.get_or_insert_with(Live::new);
+        let view = live.view();
+        self.follow_active_tab().await;
+        view
+    }
+
+    async fn follow_active_tab(&mut self) {
+        let (Some(live), Some(tab)) = (
+            self.live.as_mut(),
+            self.active.and_then(|i| self.tabs.get(i)),
+        ) else {
+            return;
+        };
+        if let Err(e) = live.follow(&tab.target_id, &tab.page).await {
+            tracing::debug!("could not start the screencast: {e}");
+        }
+    }
+
+    /// Shows where the next action lands on the live view.
+    fn mark(&self, rect: rp_perception::Rect) {
+        if let Some(live) = &self.live {
+            live.mark(Some(Mark {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                viewport_width: f64::from(self.viewport.0),
+                viewport_height: f64::from(self.viewport.1),
+            }));
+        }
+    }
+
+    fn mark_point(&self, (x, y): (f64, f64)) {
+        self.mark(rp_perception::Rect {
+            x: x - 12.0,
+            y: y - 12.0,
+            width: 24.0,
+            height: 24.0,
+        });
+    }
+
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
     }
@@ -288,6 +336,9 @@ impl Session {
 
     /// Closes the tabs and the browser context.
     pub async fn close(mut self) {
+        if let Some(mut live) = self.live.take() {
+            live.stop().await;
+        }
         for t in self.tabs.drain(..) {
             let _ = bounded(t.page.clone().close()).await;
         }
@@ -328,7 +379,13 @@ impl Session {
             Err(e) => return ToolOutcome::error(call, format!("Error: {e}")),
         };
         let before = self.tab_entries().await;
-        match self.run(call, &inv, approvals).await {
+        if let Some(live) = &self.live {
+            live.mark(None);
+        }
+        let result = self.run(call, &inv, approvals).await;
+        // The action may have opened, closed or switched tabs.
+        self.follow_active_tab().await;
+        match result {
             Ok(mut content) => {
                 let mut changes: Vec<StateChange> = self
                     .downloads
@@ -688,6 +745,7 @@ impl Session {
                 "Error: {reference} has no size on the page, so it cannot be clicked. It may be hidden."
             )));
         }
+        self.mark(rect);
         let (vw, vh) = (f64::from(self.viewport.0), f64::from(self.viewport.1));
         let x = (rect.x + rect.width / 2.0).clamp(1.0, vw - 1.0);
         let y = (rect.y + rect.height / 2.0).clamp(1.0, vh - 1.0);
@@ -715,7 +773,11 @@ impl Session {
 
     async fn point_of(&self, ti: usize, target: &Target) -> Exec<(f64, f64)> {
         match target {
-            Target::Coordinate { x, y } => Ok((*x as f64, *y as f64)),
+            Target::Coordinate { x, y } => {
+                let point = (*x as f64, *y as f64);
+                self.mark_point(point);
+                Ok(point)
+            }
             Target::Ref { reference } => {
                 let backend = self.resolve_ref(ti, reference)?;
                 Ok(self.actionable_point(ti, backend, reference).await?.0)
@@ -1273,6 +1335,9 @@ impl Session {
                     return Err(action_err("Error: form_input needs a ref target."));
                 };
                 let backend = self.resolve_ref(ti, reference)?;
+                if let Ok(rect) = self.box_of(ti, backend).await {
+                    self.mark(rect);
+                }
                 let object = self
                     .object_for(ti, backend)
                     .await
@@ -1307,6 +1372,7 @@ impl Session {
             input::parse_modifiers(modifiers).map_err(|e| action_err(format!("Error: {e}")))?;
         match target {
             Target::Coordinate { x, y } => {
+                self.mark_point((*x as f64, *y as f64));
                 self.click_at(ti, (*x as f64, *y as f64), button, count, mods)
                     .await?;
                 Ok(Output::text(format!("{verb} at ({x}, {y}).")))

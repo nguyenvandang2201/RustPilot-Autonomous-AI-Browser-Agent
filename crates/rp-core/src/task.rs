@@ -54,12 +54,22 @@ pub enum FailureKind {
     StepBudgetExceeded,
     TimeBudgetExceeded,
     CostBudgetExceeded,
-    BrowserCrashed { detail: String },
-    LlmError { detail: String },
+    BrowserCrashed {
+        detail: String,
+    },
+    LlmError {
+        detail: String,
+    },
     Refused,
     MaxTokens,
-    JudgeRejected { feedback: String },
+    JudgeRejected {
+        feedback: String,
+    },
     Cancelled,
+    /// The process running the task stopped (a server restart).
+    Interrupted {
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

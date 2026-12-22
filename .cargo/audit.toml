@@ -1,0 +1,8 @@
+# cargo-audit configuration (`cargo audit` reads it from here).
+
+[advisories]
+ignore = [
+    # `paste` is unmaintained, not vulnerable: a compile-time proc macro that Leptos (the web
+    # UI) depends on, with no fixed release. Drop this once Leptos moves off it.
+    "RUSTSEC-2024-0436",
+]
