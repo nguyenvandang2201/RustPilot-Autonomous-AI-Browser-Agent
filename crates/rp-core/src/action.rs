@@ -279,6 +279,40 @@ impl BrowserAction {
         }
     }
 
+    /// Applies `f` to every coordinate the action holds (targets and the zoom region), for
+    /// screenshots that were scaled down: the model answers in image pixels.
+    pub fn map_coordinates(&mut self, f: impl Fn(i64, i64) -> (i64, i64)) {
+        let point = |t: &mut Target| {
+            if let Target::Coordinate { x, y } = t {
+                (*x, *y) = f(*x, *y);
+            }
+        };
+        match self {
+            Self::LeftClick { target, .. }
+            | Self::RightClick { target, .. }
+            | Self::MiddleClick { target, .. }
+            | Self::DoubleClick { target, .. }
+            | Self::TripleClick { target, .. }
+            | Self::Hover { target }
+            | Self::LeftMouseDown { target }
+            | Self::LeftMouseUp { target }
+            | Self::MouseMove { target }
+            | Self::Scroll { target, .. }
+            | Self::ScrollTo { target }
+            | Self::FormInput { target, .. } => point(target),
+            Self::LeftClickDrag { from, target } => {
+                point(from);
+                point(target);
+            }
+            Self::Zoom { region } => {
+                let (x0, y0) = f(region[0], region[1]);
+                let (x1, y1) = f(region[2], region[3]);
+                *region = [x0, y0, x1, y1];
+            }
+            _ => {}
+        }
+    }
+
     /// Whether the action can change the page (and so needs auto-wait and a policy check).
     #[must_use]
     pub fn mutates_page(&self) -> bool {
@@ -304,6 +338,36 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn coordinates_can_be_rescaled() {
+        let mut a = BrowserAction::LeftClickDrag {
+            from: Target::Coordinate { x: 10, y: 20 },
+            target: Target::Ref {
+                reference: "ref_1".into(),
+            },
+        };
+        a.map_coordinates(|x, y| (x * 2, y * 3));
+        assert_eq!(
+            a,
+            BrowserAction::LeftClickDrag {
+                from: Target::Coordinate { x: 20, y: 60 },
+                target: Target::Ref {
+                    reference: "ref_1".into()
+                },
+            }
+        );
+        let mut z = BrowserAction::Zoom {
+            region: [1, 2, 3, 4],
+        };
+        z.map_coordinates(|x, y| (x + 1, y + 1));
+        assert_eq!(
+            z,
+            BrowserAction::Zoom {
+                region: [2, 3, 4, 5]
+            }
+        );
+    }
 
     #[test]
     fn every_listed_member_is_known() {

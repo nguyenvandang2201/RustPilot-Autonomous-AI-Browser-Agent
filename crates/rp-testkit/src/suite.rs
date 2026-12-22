@@ -221,8 +221,8 @@ tasks:
         let path = crate::fixtures::fixtures_dir().join("../../suites/fixtures.yaml");
         let suite = Suite::load(&path).unwrap();
         assert!(
-            suite.tasks.len() >= 20,
-            "the plan asks for at least 20 fixture tasks"
+            suite.tasks.len() >= 40,
+            "Phase 3 asks for at least 40 fixture tasks"
         );
     }
 
@@ -233,5 +233,24 @@ tasks:
         assert_eq!(suite.tasks.len(), 10);
         assert!(suite.site.is_none());
         assert!(!suite.approve, "nothing may be sent on a real site");
+    }
+
+    #[test]
+    fn the_phase_3_real_site_suite_is_valid() {
+        let dir = crate::fixtures::fixtures_dir().join("../../suites");
+        let suite = Suite::load(&dir.join("real-50.yaml")).unwrap();
+        assert_eq!(suite.tasks.len(), 50);
+        assert!(suite.site.is_none());
+        assert!(!suite.approve, "nothing may be sent on a real site");
+        let mut ids: Vec<&str> = suite.tasks.iter().map(|t| t.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 50, "task ids are unique");
+        // real-50 starts with the ten tasks of real-10.
+        let ten = Suite::load(&dir.join("real-10.yaml")).unwrap();
+        for t in &ten.tasks {
+            assert!(suite.tasks.iter().any(|u| u.id == t.id), "{}", t.id);
+        }
+        assert!(suite.tasks.iter().all(|t| !t.checks.is_empty()));
     }
 }

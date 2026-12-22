@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::TaskId;
+use crate::plan::Plan;
 use crate::ports::RiskLevel;
 use crate::task::{TaskSpec, TaskStatus};
 
@@ -63,6 +64,11 @@ pub enum TaskEvent {
     SystemHint {
         step: u32,
         text: String,
+    },
+    /// The plan was made or changed (by the planner or by the agent's `update_plan`).
+    PlanUpdated {
+        step: u32,
+        plan: Plan,
     },
     /// The user paused the task; it waits before this step.
     Paused {

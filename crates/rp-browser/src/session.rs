@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use base64::Engine as _;
 use chromey::Page;
 use chromey::cdp::browser_protocol::browser::{
-    BrowserContextId, EventDownloadWillBegin, SetDownloadBehaviorBehavior,
+    BrowserContextId, EventDownloadProgress, EventDownloadWillBegin, SetDownloadBehaviorBehavior,
     SetDownloadBehaviorParams,
 };
 use chromey::cdp::browser_protocol::dom::{
@@ -28,16 +29,16 @@ use chromey::cdp::browser_protocol::target::{
 };
 use chromey::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams, EvaluateParams};
 use chromey::error::CdpError;
-use futures::StreamExt as _;
 use rp_core::{
     ActionContext, ApprovalRequest, Approver, BrowserAction, BrowserState, ContentBlock, Decision,
-    ElementInfo, Invocation, Policy, RiskLevel, ScrollDirection, StateChange, TabEntry, Target,
-    ToolCall, ToolOutcome,
+    ElementInfo, Invocation, Policy, RiskLevel, ScrollDirection, SemanticFind, StateChange,
+    TabEntry, Target, ToolCall, ToolOutcome,
 };
-use rp_perception::{PageTree, ReadOptions};
+use rp_perception::{ImageScale, PageDigest, PageTree, ReadOptions, som};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::downloads::{DownloadLimits, DownloadLog, Watcher};
 use crate::error::BrowserError;
 use crate::live::{Live, LiveView, Mark};
 use crate::tab::Tab;
@@ -46,6 +47,36 @@ use crate::{capture, input, js, wait};
 const GET_PAGE_TEXT_CHARS: usize = 50_000;
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const SCREENSHOT_QUALITY: u8 = 75;
+/// Characters of the element list the semantic `find` sends to its model.
+const FIND_CANDIDATE_CHARS: usize = 30_000;
+/// Elements listed per kind in a page-change report.
+const DIFF_ITEMS: usize = 12;
+
+/// How screenshots are used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VisionMode {
+    /// Screenshots when the model asks for them.
+    #[default]
+    Auto,
+    /// Also a screenshot after every action that changes the page.
+    Always,
+    /// No screenshots (models without vision): `screenshot` and `zoom` return an error.
+    Never,
+}
+
+/// Optional behaviour of a session.
+#[derive(Clone, Default)]
+pub struct SessionFeatures {
+    pub vision: VisionMode,
+    /// Numbered boxes over interactive elements on screenshots (box N is `ref_N`).
+    pub set_of_mark: bool,
+    /// After an action, list what changed since the page was last read.
+    pub page_diff: bool,
+    /// A model behind `find`; word matching when `None` or when it fails.
+    pub finder: Option<Arc<dyn SemanticFind>>,
+    pub downloads: DownloadLimits,
+}
 
 /// What a session needs from the rest of RustPilot.
 pub struct SessionOptions {
@@ -53,6 +84,7 @@ pub struct SessionOptions {
     pub approver: Arc<dyn Approver>,
     /// Downloads land here (a quarantine folder, never the user's Downloads).
     pub download_dir: PathBuf,
+    pub features: SessionFeatures,
 }
 
 /// An approval the executor asked for during a batch.
@@ -91,8 +123,10 @@ pub struct Session {
     active: Option<usize>,
     next_tab: u32,
     opts: SessionOptions,
-    downloads: Arc<std::sync::Mutex<Vec<StateChange>>>,
+    downloads: Arc<std::sync::Mutex<DownloadLog>>,
     frames: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// How the last screenshot relates to CSS pixels; coordinates from the model are scaled back.
+    scale: ImageScale,
     download_task: tokio::task::JoinHandle<()>,
     /// Set once someone asked for the live view.
     live: Option<Live>,
@@ -128,7 +162,7 @@ fn stale(reference: &str) -> BrowserError {
 }
 
 /// Removes control characters and caps the length, as the `browser_state` limits require.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let t: String = text
         .chars()
         .map(|c| {
@@ -152,7 +186,7 @@ impl Session {
     ) -> Exec<Self> {
         std::fs::create_dir_all(&opts.download_dir)
             .map_err(|e| BrowserError::Launch(format!("creating the download folder: {e}")))?;
-        let (context, mut downloads_rx) = {
+        let (context, begin_rx, progress_rx) = {
             let mut b = browser.lock().await;
             let context =
                 bounded(b.create_browser_context(CreateBrowserContextParams::default())).await?;
@@ -161,23 +195,21 @@ impl Session {
             dl.download_path = Some(opts.download_dir.display().to_string());
             dl.events_enabled = Some(true);
             bounded(b.execute(dl)).await?;
-            let rx = bounded(b.event_listener::<EventDownloadWillBegin>()).await?;
-            (context, rx)
+            let begin = bounded(b.event_listener::<EventDownloadWillBegin>()).await?;
+            let progress = bounded(b.event_listener::<EventDownloadProgress>()).await?;
+            (context, begin, progress)
         };
-        let downloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let downloads: Arc<std::sync::Mutex<DownloadLog>> = Arc::default();
         let frames: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
-        let (d, fr) = (Arc::clone(&downloads), Arc::clone(&frames));
-        let download_task = tokio::spawn(async move {
-            while let Some(ev) = downloads_rx.next().await {
-                let ours = fr.lock().is_ok_and(|f| f.contains(ev.frame_id.inner()));
-                if ours && let Ok(mut list) = d.lock() {
-                    list.push(StateChange::DownloadStarted {
-                        download_id: ev.guid.clone(),
-                        url: clean(&ev.url),
-                    });
-                }
-            }
-        });
+        let watcher = Watcher {
+            browser: Arc::clone(&browser),
+            context: context.clone(),
+            dir: opts.download_dir.clone(),
+            limits: opts.features.downloads,
+            frames: Arc::clone(&frames),
+            log: Arc::clone(&downloads),
+        };
+        let download_task = tokio::spawn(watcher.run(begin_rx, progress_rx));
         let mut session = Self {
             browser,
             alive,
@@ -189,6 +221,7 @@ impl Session {
             opts,
             downloads,
             frames,
+            scale: ImageScale::IDENTITY,
             download_task,
             live: None,
         };
@@ -279,6 +312,18 @@ impl Session {
             .ok()?
             .into_value::<Option<String>>()
             .ok()?
+    }
+
+    /// A hash of what the active tab shows: URL, title, scroll position, text and form values.
+    /// It changes when an action has a visible effect (loop detection).
+    pub async fn fingerprint(&self) -> Option<u64> {
+        let t = self.tabs.get(self.active?)?;
+        t.page
+            .evaluate_expression(EvaluateParams::new(js::FINGERPRINT))
+            .await
+            .ok()?
+            .into_value::<u64>()
+            .ok()
     }
 
     /// Starts the live view (a screencast of whichever tab is active) and returns a viewer.
@@ -374,10 +419,18 @@ impl Session {
         call: &ToolCall,
         approvals: &mut Vec<ApprovalNote>,
     ) -> ToolOutcome {
-        let inv = match Invocation::parse(&call.name, &call.input) {
+        let mut inv = match Invocation::parse(&call.name, &call.input) {
             Ok(i) => i,
             Err(e) => return ToolOutcome::error(call, format!("Error: {e}")),
         };
+        if !self.scale.is_identity() {
+            // The model gives coordinates in the pixels of the scaled-down screenshot.
+            let scale = self.scale;
+            inv.action.map_coordinates(|x, y| {
+                let (cx, cy) = scale.to_css(x as f64, y as f64);
+                (cx.round() as i64, cy.round() as i64)
+            });
+        }
         let before = self.tab_entries().await;
         if let Some(live) = &self.live {
             live.mark(None);
@@ -387,11 +440,15 @@ impl Session {
         self.follow_active_tab().await;
         match result {
             Ok(mut content) => {
-                let mut changes: Vec<StateChange> = self
+                let log = self
                     .downloads
                     .lock()
                     .map(|mut d| std::mem::take(&mut *d))
                     .unwrap_or_default();
+                let mut changes: Vec<StateChange> = log.changes;
+                for note in log.notes {
+                    content.blocks.push(ContentBlock::Text { text: note });
+                }
                 if let Some((opened, _)) = content.opened.take() {
                     changes.insert(0, StateChange::TabOpened { tab_id: opened });
                 }
@@ -491,6 +548,11 @@ impl Session {
 
         let nav_before = self.tabs[ti].watch.navigations.load(Ordering::SeqCst);
         let tabs_before: HashSet<String> = self.tabs.iter().map(|t| t.target_id.clone()).collect();
+        let digest_before = (self.opts.features.page_diff
+            && action.mutates_page()
+            && !matches!(action, BrowserAction::Navigate { .. }))
+        .then(|| self.tabs[ti].tree.as_ref().map(PageDigest::of))
+        .flatten();
         let mut out = self.perform(ti, action).await?;
         // Some members tolerate failed commands; a dead browser is never tolerable.
         if !self.browser_alive().await {
@@ -505,6 +567,32 @@ impl Session {
             self.enforce_url_policy().await?;
         }
         let ai = self.active.unwrap_or(ti);
+        let same_page =
+            ai == ti && self.tabs[ti].watch.navigations.load(Ordering::SeqCst) == nav_before;
+        if let Some(before) = digest_before.filter(|_| same_page) {
+            match self.capture_tree(ti).await {
+                Ok(tree) => {
+                    let diff = rp_perception::diff::diff(&before, &PageDigest::of(&tree));
+                    if let Some(text) = diff.render(DIFF_ITEMS) {
+                        out.blocks.push(ContentBlock::Text { text });
+                    }
+                    self.tabs[ti].tree = Some(tree);
+                }
+                Err(e) => tracing::debug!("page diff skipped: {e}"),
+            }
+        }
+        if self.opts.features.vision == VisionMode::Always
+            && action.mutates_page()
+            && let Some(tab) = self.active
+        {
+            match self
+                .screenshot_blocks(tab, self.opts.features.set_of_mark)
+                .await
+            {
+                Ok(blocks) => out.blocks.extend(blocks),
+                Err(e) => tracing::debug!("screenshot after the action failed: {e}"),
+            }
+        }
         if let Some(tab) = self.tabs.get(ai) {
             let dialogs = tab.watch.take_dialogs();
             if !dialogs.is_empty() {
@@ -933,6 +1021,83 @@ impl Session {
         })
     }
 
+    /// A screenshot of the viewport, shrunk to the image limits if needed and with numbered
+    /// boxes when `marks` is set, followed by its legend. Updates the coordinate scale.
+    async fn screenshot_blocks(&mut self, ti: usize, marks: bool) -> Exec<Vec<ContentBlock>> {
+        let p = CaptureScreenshotParams {
+            format: Some(CaptureScreenshotFormat::Jpeg),
+            quality: Some(i64::from(SCREENSHOT_QUALITY)),
+            ..Default::default()
+        };
+        let r = self.page(ti).execute(p).await?;
+        let raw: &str = r.result.data.as_ref();
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .map_err(|e| BrowserError::Cdp(format!("screenshot data: {e}")))?;
+        let (mut boxes, mut legend) = (Vec::new(), Vec::new());
+        if marks {
+            let tree = self.capture_tree(ti).await?;
+            (boxes, legend) = som::marks_for(&tree, &mut self.tabs[ti].refs);
+            self.tabs[ti].tree = Some(tree);
+        }
+        let shot = som::render_screenshot(&jpeg, self.viewport, &boxes, SCREENSHOT_QUALITY)
+            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
+        self.scale = shot.scale;
+        let mut text = format!(
+            "Screenshot of the viewport ({}x{}).",
+            self.viewport.0, self.viewport.1
+        );
+        if !shot.scale.is_identity() {
+            text.push_str(&format!(
+                " The image is scaled to {}x{}; give coordinates in image pixels.",
+                shot.width, shot.height
+            ));
+        }
+        let mut blocks = vec![
+            ContentBlock::Text { text },
+            ContentBlock::Image {
+                media_type: "image/jpeg".into(),
+                data: base64::engine::general_purpose::STANDARD.encode(&shot.jpeg),
+                width: shot.width,
+                height: shot.height,
+            },
+        ];
+        if !legend.is_empty() {
+            blocks.push(ContentBlock::Text {
+                text: format!(
+                    "Numbered boxes on the screenshot: box N is element ref_N.\n{}",
+                    legend.join("\n")
+                ),
+            });
+        }
+        Ok(blocks)
+    }
+
+    /// `find` through a model, with word matching as the fallback.
+    async fn semantic_find(
+        &mut self,
+        ti: usize,
+        tree: &PageTree,
+        finder: &dyn SemanticFind,
+        query: &str,
+    ) -> String {
+        let candidates =
+            rp_perception::candidates(tree, &mut self.tabs[ti].refs, FIND_CANDIDATE_CHARS);
+        if candidates.is_empty() || query.trim().is_empty() {
+            return rp_perception::find(tree, &mut self.tabs[ti].refs, query);
+        }
+        match finder.pick(query, &candidates).await {
+            Ok(picked) => rp_perception::format_picked(tree, &mut self.tabs[ti].refs, &picked)
+                .unwrap_or_else(|| {
+                    format!("No elements match \"{query}\". Try read_page with filter \"all\".")
+                }),
+            Err(e) => {
+                tracing::info!("semantic find failed, using word matching: {e}");
+                rp_perception::find(tree, &mut self.tabs[ti].refs, query)
+            }
+        }
+    }
+
     async fn capture_tree(&mut self, ti: usize) -> Exec<PageTree> {
         let raw = capture::snapshot(self.page(ti)).await?;
         Ok(PageTree::build(&raw))
@@ -1010,18 +1175,19 @@ impl Session {
     async fn perform(&mut self, ti: usize, action: &BrowserAction) -> Exec<Output> {
         match action {
             BrowserAction::Navigate { url } => self.navigate(ti, url).await,
+            BrowserAction::Screenshot | BrowserAction::Zoom { .. }
+                if self.opts.features.vision == VisionMode::Never =>
+            {
+                Err(action_err(
+                    "Error: screenshots are turned off for this model. Use read_page, find or get_page_text.",
+                ))
+            }
             BrowserAction::Screenshot => {
-                let img = self.screenshot_block(ti, None).await?;
+                let blocks = self
+                    .screenshot_blocks(ti, self.opts.features.set_of_mark)
+                    .await?;
                 Ok(Output {
-                    blocks: vec![
-                        ContentBlock::Text {
-                            text: format!(
-                                "Screenshot of the viewport ({}x{}).",
-                                self.viewport.0, self.viewport.1
-                            ),
-                        },
-                        img,
-                    ],
+                    blocks,
                     opened: None,
                 })
             }
@@ -1036,9 +1202,10 @@ impl Session {
                 let scale = (f64::from(self.viewport.0) / w)
                     .min(f64::from(self.viewport.1) / h)
                     .clamp(0.1, 4.0);
-                let img = self
+                let mut img = self
                     .screenshot_block(ti, Some(([x0, y0, w, h], scale)))
                     .await?;
+                fit_image(&mut img)?;
                 Ok(Output {
                     blocks: vec![img],
                     opened: None,
@@ -1306,7 +1473,10 @@ impl Session {
             }
             BrowserAction::Find { query } => {
                 let tree = self.capture_tree(ti).await?;
-                let text = rp_perception::find(&tree, &mut self.tabs[ti].refs, query);
+                let text = match self.opts.features.finder.clone() {
+                    Some(finder) => self.semantic_find(ti, &tree, finder.as_ref(), query).await,
+                    None => rp_perception::find(&tree, &mut self.tabs[ti].refs, query),
+                };
                 self.tabs[ti].tree = Some(tree);
                 Ok(Output::text(text))
             }
@@ -1453,6 +1623,32 @@ impl Output {
             opened: None,
         }
     }
+}
+
+/// Shrinks an image block that is larger than the model's image limits.
+fn fit_image(block: &mut ContentBlock) -> Exec<()> {
+    let ContentBlock::Image {
+        data,
+        width,
+        height,
+        ..
+    } = block
+    else {
+        return Ok(());
+    };
+    if rp_perception::vision::fit(*width, *height) == (*width, *height) {
+        return Ok(());
+    }
+    let jpeg = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|e| BrowserError::Cdp(format!("screenshot data: {e}")))?;
+    if let Some((small, w, h)) = rp_perception::vision::fit_jpeg(&jpeg, SCREENSHOT_QUALITY)
+        .map_err(|e| BrowserError::Cdp(e.to_string()))?
+    {
+        *data = base64::engine::general_purpose::STANDARD.encode(small);
+        (*width, *height) = (w, h);
+    }
+    Ok(())
 }
 
 fn describe_target(t: &Target) -> String {

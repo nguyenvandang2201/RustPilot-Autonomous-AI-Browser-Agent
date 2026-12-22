@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Linh Kiện Số – Bàn phím và chuột</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  main { padding: 24px; max-width: 980px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  #cart { border: 1px solid #ccc; padding: 12px; margin-top: 24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Linh Kiện Số</h1>
+  <p>Mọi sản phẩm là web component; nội dung nằm trong shadow DOM.</p>
+  <div class="grid">
+    <product-card sku="K87" name="Bàn phím cơ K87" price="890000">
+      <spec-row label="Kết nối" value="USB-C, Bluetooth 5.1"></spec-row>
+      <spec-row label="Switch" value="Gateron Brown"></spec-row>
+    </product-card>
+    <product-card sku="M3" name="Chuột không dây M3" price="350000">
+      <spec-row label="Kết nối" value="USB 2.4 GHz"></spec-row>
+      <spec-row label="Pin" value="1 pin AA, khoảng 12 tháng"></spec-row>
+    </product-card>
+    <product-card sku="PAD" name="Lót chuột cỡ lớn" price="190000">
+      <spec-row label="Kích thước" value="900 × 400 mm"></spec-row>
+    </product-card>
+  </div>
+  <section id="cart" aria-label="Giỏ hàng">
+    <h2>Giỏ hàng</h2>
+    <ul id="lines"><li>Chưa có sản phẩm.</li></ul>
+    <p id="total">Tổng: 0 ₫</p>
+  </section>
+</main>
+<script>
+const vnd = n => n.toLocaleString('vi-VN') + ' ₫';
+
+// One specification row, itself with a shadow root (nested inside the card's).
+customElements.define('spec-row', class extends HTMLElement {
+  connectedCallback() {
+    if (this.shadowRoot) return;
+    this.attachShadow({ mode: 'open' }).innerHTML =
+      `<style>div{display:flex;gap:8px;font-size:14px}b{min-width:80px}</style>
+       <div><b>${this.getAttribute('label')}</b><span>${this.getAttribute('value')}</span></div>`;
+  }
+});
+
+customElements.define('product-card', class extends HTMLElement {
+  connectedCallback() {
+    if (this.shadowRoot) return;
+    const name = this.getAttribute('name');
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host { display: block; border: 1px solid #ddd; border-radius: 8px; padding: 12px; }
+        .qty { display: flex; gap: 4px; align-items: center; margin: 8px 0; }
+        .qty input { width: 48px; text-align: center; }
+      </style>
+      <h3>${name}</h3>
+      <p class="price">${vnd(+this.getAttribute('price'))}</p>
+      <div class="qty">
+        <button type="button" class="minus" aria-label="Giảm số lượng ${name}">−</button>
+        <input type="number" min="1" value="1" aria-label="Số lượng ${name}">
+        <button type="button" class="plus" aria-label="Tăng số lượng ${name}">+</button>
+      </div>
+      <button type="button" class="add">Thêm vào giỏ</button>
+      <details><summary>Thông số kỹ thuật</summary><slot></slot></details>`;
+    const input = root.querySelector('input');
+    root.querySelector('.minus').addEventListener('click', () => { input.value = Math.max(1, +input.value - 1); });
+    root.querySelector('.plus').addEventListener('click', () => { input.value = +input.value + 1; });
+    root.querySelector('.add').addEventListener('click', () => {
+      this.dispatchEvent(new CustomEvent('add-to-cart', {
+        bubbles: true, composed: true,
+        detail: { sku: this.getAttribute('sku'), name, price: +this.getAttribute('price'), qty: Math.max(1, Math.floor(+input.value)) },
+      }));
+    });
+  }
+});
+
+const cart = new Map();
+document.addEventListener('add-to-cart', e => {
+  const d = e.detail;
+  const line = cart.get(d.sku) || { ...d, qty: 0 };
+  line.qty += d.qty;
+  cart.set(d.sku, line);
+  const lines = [...cart.values()];
+  document.getElementById('lines').innerHTML =
+    lines.map(l => `<li>${l.name} (${l.sku}) × ${l.qty}: ${vnd(l.qty * l.price)}</li>`).join('');
+  document.getElementById('total').textContent = 'Tổng: ' + vnd(lines.reduce((s, l) => s + l.qty * l.price, 0));
+});
+</script>
+</body>
+</html>

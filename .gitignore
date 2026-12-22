@@ -12,6 +12,8 @@
 /artifacts/
 /spikes/cdp/out/
 /rustpilot-data/
+# Site hints learned from web pages (Phase 3)
+/memory/
 
 # The web UI built by trunk
 /crates/rp-web/dist/

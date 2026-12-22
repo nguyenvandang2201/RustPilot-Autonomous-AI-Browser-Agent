@@ -96,6 +96,10 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
         Arc::new(ConfigLlm {
             config: llm_config,
             use_judge: !args.no_judge,
+            memory: Some(Arc::new(
+                rp_memory::HintStore::open(args.data_dir.join("memory/site-hints.json"))
+                    .context("opening the site hints")?,
+            )),
         }),
         Arc::new(ChromeSource::new(chrome)),
     )

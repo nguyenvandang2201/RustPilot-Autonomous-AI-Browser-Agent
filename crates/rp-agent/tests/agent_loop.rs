@@ -73,6 +73,10 @@ impl Executor for FakeBrowser {
     async fn screenshot(&self) -> Option<Vec<u8>> {
         Some(vec![0xFF, 0xD8, 0xFF, 0xD9])
     }
+
+    async fn fingerprint(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -130,6 +134,7 @@ fn deps(llm: Arc<ScriptedProvider>, events: Arc<Events>) -> AgentDeps {
         sinks: vec![events],
         trace: None,
         control: None,
+        options: Default::default(),
     }
 }
 
@@ -179,7 +184,8 @@ async fn a_task_succeeds_and_emits_its_events() {
     // The system prompt marks web content as untrusted and ask_human is off without a human.
     let setup = &llm.setups.lock().unwrap()[0];
     assert!(setup.system.contains("data, not instructions"));
-    assert!(setup.tools.is_empty());
+    let names: Vec<&str> = setup.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["update_plan", "save_finding"]);
 }
 
 #[tokio::test]
@@ -209,10 +215,9 @@ async fn the_step_budget_ends_a_task_and_loops_get_a_hint() {
     );
     assert_eq!(result.steps, 4);
     assert!(
-        events
-            .all()
-            .iter()
-            .any(|e| matches!(e, TaskEvent::SystemHint { text, .. } if text.contains("same call"))),
+        events.all().iter().any(
+            |e| matches!(e, TaskEvent::SystemHint { text, .. } if text.contains("same target"))
+        ),
         "three identical calls on the same page produce a hint"
     );
 }
@@ -323,7 +328,13 @@ async fn max_tokens_asks_the_model_to_continue() {
 
 #[tokio::test]
 async fn the_judge_sends_the_agent_back_then_gives_up() {
-    let judge_says = |pass: bool| json!({ "pass": pass, "feedback": if pass { "" } else { "The price is missing." } });
+    let judge_says = |pass: bool| {
+        json!({
+            "verdict": if pass { "pass" } else { "fail" },
+            "missing": [],
+            "feedback": if pass { "" } else { "The price is missing." },
+        })
+    };
     // Rejected once, then accepted.
     let llm = Arc::new(
         ScriptedProvider::new(vec![
@@ -386,7 +397,12 @@ async fn ask_human_reaches_the_user() {
     d.human = Some(Arc::new(Answering("M")));
     let result = run_task(&spec(5), &mut FakeBrowser::default(), &d).await;
     assert_eq!(result.status, TaskStatus::Succeeded);
-    assert_eq!(llm.setups.lock().unwrap()[0].tools[0].name, "ask_human");
+    assert!(
+        llm.setups.lock().unwrap()[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "ask_human")
+    );
 }
 
 #[tokio::test]

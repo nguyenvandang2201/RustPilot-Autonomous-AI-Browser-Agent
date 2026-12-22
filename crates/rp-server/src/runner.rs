@@ -7,13 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rp_agent::setup::Toggles;
 use rp_agent::{
-    AcceptAll, AgentDeps, EventSink, Executor, Judge, LlmJudge, TaskControl, TraceWriter,
-    run_task_with_id,
+    AcceptAll, AgentDeps, AgentOptions, EventSink, Executor, Judge, LlmJudge, TaskControl,
+    TraceWriter, run_task_with_id,
 };
-use rp_browser::{Browser, ChromeConfig, LiveView, Session, SessionOptions};
+use rp_browser::{Browser, ChromeConfig, LiveView, Session, SessionFeatures, SessionOptions};
 use rp_core::{EventEnvelope, FailureKind, Limits, TaskId, TaskSpec};
-use rp_llm::{LlmConfig, LlmProvider, ModelSettings};
+use rp_llm::{LlmConfig, LlmProvider, ModelSettings, ProviderKind};
+use rp_memory::HintStore;
 use rp_policy::{PolicyConfig, RulePolicy};
 use rp_protocol::{CreateTask, Highlight, ServerMsg, TaskSummary, encode_frame};
 use rp_store::Store;
@@ -29,6 +31,10 @@ pub struct LlmChoice {
     pub actor: ModelSettings,
     /// `None`: the final answer is accepted without a judge.
     pub judge: Option<ModelSettings>,
+    /// Browser features for the task's session (vision, Set-of-Mark, semantic `find`).
+    pub features: SessionFeatures,
+    /// Planner, memory and context management for the agent.
+    pub options: AgentOptions,
 }
 
 /// Picks the model for a task by profile name.
@@ -41,6 +47,8 @@ pub trait LlmSource: Send + Sync {
 pub struct ConfigLlm {
     pub config: LlmConfig,
     pub use_judge: bool,
+    /// Site hints shared by every task.
+    pub memory: Option<Arc<HintStore>>,
 }
 
 impl LlmSource for ConfigLlm {
@@ -48,10 +56,15 @@ impl LlmSource for ConfigLlm {
         let name = (profile != "default").then_some(profile);
         let (_, p) = self.config.profile(name).map_err(|e| e.to_string())?;
         let provider = self.config.provider(p).map_err(|e| e.to_string())?;
+        let toggles = Toggles::standard(p.vision, p.provider == ProviderKind::Anthropic);
+        let (features, options) =
+            rp_agent::setup::standard(&provider, &p.actor, toggles, self.memory.clone());
         Ok(LlmChoice {
             provider,
             actor: p.actor.clone(),
             judge: self.use_judge.then(|| p.judge.clone()),
+            features,
+            options,
         })
     }
 }
@@ -360,6 +373,7 @@ impl Runner {
                 policy: Arc::new(RulePolicy::new(policy)),
                 approver,
                 download_dir: trace.dir().join("downloads"),
+                features: choice.features.clone(),
             })
             .await;
         let mut browser = match opened {
@@ -399,6 +413,7 @@ impl Runner {
             ],
             trace: Some(trace),
             control: Some(control),
+            options: choice.options,
         };
         let result = run_task_with_id(id, spec, &mut *browser, &deps).await;
         tracing::info!(task = %id, status = ?result.status, steps = result.steps, "task finished");

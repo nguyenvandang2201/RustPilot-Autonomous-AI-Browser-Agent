@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Hỗ trợ khách hàng</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; background: #f1faee; }
+  #hours { margin-top: 8px; }
+  /* A fixed place for the button, so tests can click it by coordinates. */
+  #show { position: absolute; left: 12px; top: 120px; width: 160px; height: 32px; }
+  #hours { position: absolute; left: 12px; top: 160px; }
+</style>
+</head>
+<body>
+<h3>Tổng đài Giao Nhanh</h3>
+<p>Số điện thoại: <strong>1900 6868</strong></p>
+<button id="show" type="button">Xem giờ làm việc</button>
+<p id="hours" hidden>Giờ làm việc: 7:30–21:00, kể cả cuối tuần.</p>
+<script>
+  document.getElementById('show').addEventListener('click', () => {
+    document.getElementById('hours').hidden = false;
+    // Tell the embedding page (it cannot look inside this frame).
+    parent.postMessage({ hoursShown: true }, '*');
+  });
+</script>
+</body>
+</html>

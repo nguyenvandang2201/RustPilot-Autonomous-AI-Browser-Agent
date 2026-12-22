@@ -1,13 +1,15 @@
 //! `find`: match a natural-language query against element roles and names.
 //!
-//! Phase 1 uses word matching (accent-insensitive). Phase 3 adds an LLM-backed `find`.
+//! [`find`] matches words (accent-insensitive). [`candidates`] and [`format_picked`] support
+//! the LLM-backed `find`: a model picks from the candidate list, word matching is the fallback.
 
 use crate::normalize::words;
 use crate::refs::RefRegistry;
 use crate::serialize::element_line;
 use crate::tree::PageTree;
 
-const MAX_RESULTS: usize = 20;
+/// The most elements `find` returns.
+pub const MAX_RESULTS: usize = 20;
 
 /// Words in a query that name a role rather than content.
 fn role_words(role: &str) -> &'static [&'static str] {
@@ -99,4 +101,63 @@ pub fn find(tree: &PageTree, refs: &mut RefRegistry, query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The elements a model picks from for `find`: one line per element that has a reference,
+/// in document order. Interactive elements and headings come first when the list must be cut.
+pub fn candidates(tree: &PageTree, refs: &mut RefRegistry, max_chars: usize) -> String {
+    let wanted = |e: &crate::tree::Element| {
+        e.rendered
+            && !e.is_text
+            && e.backend_node_id.is_some()
+            && (e.interactive || !e.name.is_empty())
+    };
+    let primary = |e: &crate::tree::Element| e.interactive || e.role == "heading";
+    let mut keep = vec![false; tree.elements.len()];
+    let mut used = 0;
+    for pass in [true, false] {
+        for (i, e) in tree.elements.iter().enumerate() {
+            if keep[i] || !wanted(e) || primary(e) != pass {
+                continue;
+            }
+            // Estimated line length, without assigning a reference yet.
+            let cost = e.role.len() + e.name.chars().count().min(120) + 24;
+            if used + cost > max_chars {
+                continue;
+            }
+            used += cost;
+            keep[i] = true;
+        }
+    }
+    tree.elements
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(e, _)| {
+            let mut line = element_line(e, refs);
+            if !e.in_viewport {
+                line.push_str(" (off screen)");
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `find` result for the references a model picked, in its order. References that are
+/// not on the page are dropped; `None` when none is left.
+pub fn format_picked(tree: &PageTree, refs: &mut RefRegistry, picked: &[String]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<i64> = picked
+        .iter()
+        .filter_map(|r| refs.resolve(r))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let lines: Vec<String> = ids
+        .into_iter()
+        .filter_map(|id| tree.elements.iter().find(|e| e.backend_node_id == Some(id)))
+        .take(MAX_RESULTS)
+        .map(|e| element_line(e, refs))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }

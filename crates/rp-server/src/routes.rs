@@ -288,6 +288,20 @@ pub(crate) async fn screenshot(
     Ok(file_response(bytes, &artifact.mime))
 }
 
+/// Deletes every screenshot of a task (the steps and events are kept).
+#[utoipa::path(delete, path = "/api/v1/tasks/{id}/screenshots", tag = "artifacts",
+    params(("id" = String, Path, description = "Task id")),
+    responses((status = 200, description = "How many screenshots were deleted"), (status = 404)))]
+pub(crate) async fn delete_screenshots(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let id = task_id(&id)?;
+    state.store.task(id).await?.ok_or(ApiError::NotFound)?;
+    let deleted = state.store.delete_screenshots(Some(id), None).await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
 /// A stored file by id.
 #[utoipa::path(get, path = "/api/v1/artifacts/{id}", tag = "artifacts",
     params(("id" = String, Path, description = "Artifact id")),

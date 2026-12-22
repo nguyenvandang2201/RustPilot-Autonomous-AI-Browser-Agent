@@ -11,6 +11,7 @@ repository.workspace = true
 rp-browser.workspace = true
 rp-core.workspace = true
 rp-llm.workspace = true
+rp-memory.workspace = true
 rp-policy.workspace = true
 async-trait.workspace = true
 minijinja.workspace = true

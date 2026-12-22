@@ -12,6 +12,7 @@ rp-agent.workspace = true
 rp-browser.workspace = true
 rp-core.workspace = true
 rp-llm.workspace = true
+rp-memory.workspace = true
 rp-policy.workspace = true
 rp-protocol = { workspace = true, features = ["openapi"] }
 rp-store.workspace = true

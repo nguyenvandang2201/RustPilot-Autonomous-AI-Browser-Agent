@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Bảng tính phí</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; }
+  label { display: block; margin: 8px 0; }
+  #fee { font-weight: bold; margin-top: 12px; }
+  iframe { border: 1px dashed #999; margin-top: 12px; }
+</style>
+</head>
+<body>
+<form id="calc">
+  <label>Gửi từ <select name="from">
+    <option>Hà Nội</option><option>Đà Nẵng</option><option>TP. Hồ Chí Minh</option>
+  </select></label>
+  <label>Gửi đến <select name="to">
+    <option>Hà Nội</option><option>Đà Nẵng</option><option>TP. Hồ Chí Minh</option>
+  </select></label>
+  <label>Khối lượng (kg) <input name="weight" type="number" min="0.1" step="0.1" value="1"></label>
+  <button type="submit">Tính phí</button>
+</form>
+<p id="fee" role="status"></p>
+<!-- A nested frame, same origin. -->
+<iframe title="Khuyến mãi" src="promo.html" width="400" height="70"></iframe>
+<script>
+  // Base fee for the route plus 10.000 ₫ (same city: 5.000 ₫) for each started kilogram after the first.
+  const BASE = { same: 20000, near: 35000, far: 42000 };
+  const ORDER = ['Hà Nội', 'Đà Nẵng', 'TP. Hồ Chí Minh'];
+  const vnd = n => n.toLocaleString('vi-VN') + ' ₫';
+  document.getElementById('calc').addEventListener('submit', e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const w = parseFloat(f.get('weight'));
+    if (!(w > 0)) { document.getElementById('fee').textContent = 'Khối lượng không hợp lệ.'; return; }
+    const d = Math.abs(ORDER.indexOf(f.get('from')) - ORDER.indexOf(f.get('to')));
+    const zone = d === 0 ? 'same' : d === 1 ? 'near' : 'far';
+    const extra = (Math.ceil(w) - 1) * (zone === 'same' ? 5000 : 10000);
+    document.getElementById('fee').textContent =
+      `Phí vận chuyển ${f.get('from')} → ${f.get('to')}, ${w} kg: ${vnd(BASE[zone] + extra)}`;
+  });
+</script>
+</body>
+</html>

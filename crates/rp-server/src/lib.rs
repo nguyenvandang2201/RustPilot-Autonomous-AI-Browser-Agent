@@ -55,6 +55,8 @@ pub struct ServerConfig {
     pub approval_timeout: Duration,
     /// Origins besides the server's own allowed to make changes (a dev server for the UI).
     pub allowed_origins: Vec<String>,
+    /// Screenshots older than this are deleted (at start and every six hours); `None` keeps them.
+    pub screenshot_retention: Option<Duration>,
 }
 
 impl ServerConfig {
@@ -66,6 +68,7 @@ impl ServerConfig {
             max_parallel: 2,
             approval_timeout: Duration::from_secs(300),
             allowed_origins: Vec::new(),
+            screenshot_retention: Some(Duration::from_secs(30 * 24 * 3600)),
         }
     }
 }
@@ -110,6 +113,26 @@ impl Server {
                 interrupted.len()
             );
         }
+        if let Some(keep) = config.screenshot_retention {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+                loop {
+                    tick.tick().await;
+                    let keep_ms = u64::try_from(keep.as_millis()).unwrap_or(u64::MAX);
+                    match store
+                        .delete_screenshots(None, Some(now_ms().saturating_sub(keep_ms)))
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            tracing::info!("deleted {n} screenshots past the retention period")
+                        }
+                        Err(e) => tracing::warn!("screenshot retention: {e}"),
+                    }
+                }
+            });
+        }
         let runs_dir = config.data_dir.join("runs");
         let hub = Hub::start(store.clone(), runs_dir.clone());
         let approvals = Arc::new(Approvals::default());
@@ -143,6 +166,10 @@ impl Server {
             .route("/tasks/{id}", get(routes::get_task))
             .route("/tasks/{id}/steps", get(routes::get_steps))
             .route("/tasks/{id}/events", get(routes::get_events))
+            .route(
+                "/tasks/{id}/screenshots",
+                axum::routing::delete(routes::delete_screenshots),
+            )
             .route("/tasks/{id}/pause", post(routes::pause))
             .route("/tasks/{id}/resume", post(routes::resume))
             .route("/tasks/{id}/cancel", post(routes::cancel))

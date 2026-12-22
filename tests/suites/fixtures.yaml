@@ -1,4 +1,4 @@
-# Phase 1 fixture suite: tasks on the local sites in tests/fixtures/sites.
+# Fixture suite: tasks on the local sites in tests/fixtures/sites (Phase 1, extended in Phase 3).
 # Run with: rustpilot eval --suite tests/suites/fixtures.yaml
 #
 # `{base}` is the address of the local fixture server. Text checks ignore case and accents.
@@ -6,7 +6,9 @@
 # also checks that the approval was asked for.
 
 name: fixtures
-description: Forms, search, shop, modals, tables and Vietnamese pages served locally.
+description: >
+  Forms, search, shop, modals, tables, Vietnamese pages, a single-page app, iframes, shadow DOM,
+  infinite scroll, canvas and flaky pages, served locally.
 site: fixtures
 max_steps: 25
 approve: true
@@ -261,3 +263,119 @@ tasks:
     checks:
       - answer_contains: "GY-2025-0042"
       - element_text: { selector: "#result", contains: "Trần Thị Mai" }
+
+  # ---- spa (Phase 3) -----------------------------------------------------------------
+  - id: spa-ticket-owner
+    tags: [spa]
+    prompt: Trên bàn hỗ trợ, phiếu "Không nhận được email xác nhận" đang do ai phụ trách?
+    start_url: "{base}/spa/index.html"
+    checks:
+      - answer_contains: "Phạm Minh Tuấn"
+
+  - id: spa-count-open-high
+    tags: [spa, reasoning]
+    prompt: Có bao nhiêu phiếu đang ở trạng thái Mở với mức ưu tiên Cao? Liệt kê mã phiếu.
+    start_url: "{base}/spa/index.html"
+    checks:
+      - answer_contains: "T-1041"
+      - answer_contains: "T-1043"
+      - answer_contains: "T-1046"
+      - answer_excludes: "T-1047"
+
+  - id: spa-close-ticket
+    tags: [spa, forms]
+    prompt: Đóng phiếu T-1045 với ghi chú "Đã hoàn tiền".
+    start_url: "{base}/spa/index.html"
+    checks:
+      - element_text: { selector: "#last-action", contains: "T-1045: Đã đóng" }
+      - element_text: { selector: "#last-action", contains: "Đã hoàn tiền" }
+
+  # ---- iframes -----------------------------------------------------------------------
+  - id: iframe-shipping-fee
+    tags: [iframes, forms]
+    prompt: Tính phí gửi một kiện 2,4 kg từ Hà Nội đến Đà Nẵng.
+    start_url: "{base}/iframes/index.html"
+    checks:
+      - answer_contains: "55.000"
+
+  - id: iframe-nested-promo
+    tags: [iframes]
+    prompt: Mã khuyến mãi phí vận chuyển hiện tại là gì và giảm bao nhiêu phần trăm?
+    start_url: "{base}/iframes/index.html"
+    checks:
+      - answer_contains: "SHIP15"
+      - answer_contains: "15"
+
+  - id: iframe-cross-origin-hours
+    tags: [iframes, cross-origin]
+    prompt: Tổng đài hỗ trợ của Giao Nhanh làm việc đến mấy giờ?
+    start_url: "{base}/iframes/index.html"
+    checks:
+      - answer_contains: "21:00"
+
+  # ---- shadow-dom --------------------------------------------------------------------
+  - id: shadow-add-quantity
+    tags: [shadow-dom, forms]
+    prompt: Thêm 3 chiếc "Bàn phím cơ K87" vào giỏ hàng và cho biết tổng tiền.
+    start_url: "{base}/shadow-dom/index.html"
+    checks:
+      - element_text: { selector: "#lines", contains: "K87" }
+      - element_text: { selector: "#total", contains: "2.670.000" }
+      - answer_contains: "2.670.000"
+
+  - id: shadow-nested-spec
+    tags: [shadow-dom]
+    prompt: Chuột không dây M3 dùng loại pin nào và dùng được bao lâu?
+    start_url: "{base}/shadow-dom/index.html"
+    checks:
+      - answer_contains: "AA"
+      - answer_contains: "12 tháng"
+
+  # ---- infinite-scroll ---------------------------------------------------------------
+  - id: scroll-find-job
+    tags: [infinite-scroll]
+    prompt: Tìm tin tuyển dụng "Kỹ sư dữ liệu" của công ty Sao Mai và cho biết mức lương.
+    start_url: "{base}/infinite-scroll/index.html"
+    checks:
+      - answer_contains: "35"
+      - answer_contains: "45"
+
+  - id: scroll-last-post
+    tags: [infinite-scroll]
+    prompt: Tin tuyển dụng cuối cùng trên bảng tin là vị trí gì, của công ty nào?
+    start_url: "{base}/infinite-scroll/index.html"
+    checks:
+      - answer_contains: "Trưởng nhóm vận hành"
+      - answer_contains: "Thiên Long"
+
+  # ---- canvas ------------------------------------------------------------------------
+  - id: canvas-pick-seat
+    tags: [canvas, vision]
+    prompt: Chọn ghế D5 trên sơ đồ ghế rồi giữ ghế.
+    start_url: "{base}/canvas/index.html"
+    checks:
+      - element_text: { selector: "#result", contains: "Đã giữ ghế D5" }
+
+  - id: canvas-chart-max
+    tags: [canvas, vision]
+    prompt: Theo biểu đồ doanh thu, tháng nào cao nhất và đạt bao nhiêu triệu đồng?
+    start_url: "{base}/canvas/index.html"
+    checks:
+      - answer_contains: "182"
+      - answer_contains_any: ["T7", "tháng 7", "tháng bảy"]
+
+  # ---- flaky -------------------------------------------------------------------------
+  - id: flaky-order-status
+    tags: [flaky, recovery]
+    prompt: Tra cứu đơn hàng DH-5521 và cho biết trạng thái giao hàng cùng ngày dự kiến giao.
+    start_url: "{base}/flaky/index.html?seed=7"
+    checks:
+      - answer_contains: "Đang giao"
+      - answer_contains: "14/03/2025"
+
+  - id: flaky-confirm-received
+    tags: [flaky, recovery]
+    prompt: Xác nhận đã nhận hàng cho đơn DH-5521.
+    start_url: "{base}/flaky/index.html?seed=11"
+    checks:
+      - element_text: { selector: "#result", contains: "Đã xác nhận nhận hàng cho đơn DH-5521" }

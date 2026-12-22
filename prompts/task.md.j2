@@ -7,3 +7,15 @@ The browser has already opened {{ start_url }}{% if start_error %}, but loading 
 {%- endif %}
 
 You have at most {{ max_steps }} turns.
+{%- if plan %}
+
+A planner suggested this plan. Follow it while it works, change it with `update_plan` when it does not:
+
+<plan>
+{{ plan }}
+</plan>
+{%- endif %}
+{%- if site_hints %}
+
+{{ site_hints }}
+{%- endif %}

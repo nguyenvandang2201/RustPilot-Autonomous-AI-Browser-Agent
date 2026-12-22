@@ -1,8 +1,10 @@
-//! RustPilot command-line interface: `run`, `eval`, `serve` and `doctor`.
+//! RustPilot command-line interface: `run`, `eval`, `serve`, `memory`, `gc` and `doctor`.
 
 mod console;
 mod doctor;
 mod eval;
+mod housekeeping;
+mod report;
 mod run;
 mod serve;
 
@@ -27,6 +29,11 @@ enum Command {
     Serve(serve::ServeArgs),
     /// Check that this machine can run RustPilot (browser, writable folders, credentials).
     Doctor(doctor::DoctorArgs),
+    /// List or delete the site hints learned from earlier runs.
+    #[command(subcommand)]
+    Memory(housekeeping::MemoryCommand),
+    /// Delete screenshots older than the retention period from run traces.
+    Gc(housekeeping::GcArgs),
 }
 
 fn main() -> ExitCode {
@@ -40,6 +47,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let command = match cli.command {
         Command::Doctor(args) => return doctor::run(&args),
+        Command::Memory(cmd) => return report(housekeeping::memory(&cmd)),
+        Command::Gc(args) => return report(housekeeping::gc(&args)),
         other => other,
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -57,9 +66,13 @@ fn main() -> ExitCode {
             Command::Run(args) => run::run(args).await,
             Command::Eval(args) => eval::eval(args).await,
             Command::Serve(args) => serve::serve(args).await,
-            Command::Doctor(_) => Ok(true),
+            Command::Doctor(_) | Command::Memory(_) | Command::Gc(_) => Ok(true),
         }
     });
+    report(result)
+}
+
+fn report(result: anyhow::Result<bool>) -> ExitCode {
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(2),

@@ -1,0 +1,446 @@
+# Phase 3 suite on public websites: the 10 tasks of real-10 plus 40 more, read-only except
+# for forms that are filled but not sent. It needs a model credential and network access, so it
+# never runs in CI. Run it by hand, three times, and compare runs by their confidence intervals:
+#
+#   rustpilot eval --suite tests/suites/real-50.yaml --runs 3
+#
+# The expected answers of the first 10 tasks were checked against the sites on 2026-12-21,
+# the other 40 on 2026-12-22. If a task starts failing for no clear reason, open its page first:
+# the site may have changed.
+#
+# The sites: books.toscrape.com, quotes.toscrape.com and scrapethissite.com are sandboxes made
+# for scraping practice (static catalogues, AJAX, iframes); the others are reference pages
+# whose facts do not change.
+#
+# The simulated user refuses every sensitive action.
+
+name: real-50
+description: >
+  Finding facts, comparing, counting and filling forms on public websites, including AJAX
+  content, iframes and paginated tables.
+max_steps: 30
+approve: false
+
+tasks:
+  # ---- finding information -----------------------------------------------------------
+  - id: wiki-fansipan
+    tags: [info, vi]
+    prompt: >
+      Đỉnh Fansipan cao bao nhiêu mét theo Wikipedia tiếng Việt?
+    start_url: "https://vi.wikipedia.org/"
+    checks:
+      - url_contains: "wikipedia.org"
+      - answer_contains_any: ["3.147", "3147", "3,147"]
+
+  - id: wiki-rust
+    tags: [info, long-page]
+    prompt: >
+      Trên Wikipedia tiếng Anh, ngôn ngữ lập trình Rust xuất hiện lần đầu (First appeared) vào năm nào?
+    start_url: "https://en.wikipedia.org/wiki/Main_Page"
+    checks:
+      - url_contains: "Rust"
+      - answer_contains: "2012"
+
+  - id: pep8-authors
+    tags: [info]
+    prompt: >
+      Who are the authors of PEP 8? List all of them.
+    start_url: "https://peps.python.org/"
+    checks:
+      - answer_contains: "Guido van Rossum"
+      - answer_contains: "Barry Warsaw"
+      - answer_contains: "Coghlan"
+
+  - id: quotes-author
+    tags: [info, navigation]
+    prompt: >
+      Câu trích dẫn "A day without sunshine is like, you know, night." là của ai?
+      Tìm trong các trích dẫn có thẻ humor.
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "Steve Martin"
+
+  - id: hockey-search
+    tags: [info, search, table]
+    prompt: >
+      Đội Boston Bruins thắng bao nhiêu trận trong mùa giải 1990?
+    start_url: "https://www.scrapethissite.com/pages/forms/"
+    checks:
+      - answer_contains: "44"
+
+  # ---- shops and prices --------------------------------------------------------------
+  - id: books-count
+    tags: [shop, category]
+    prompt: >
+      Chuyên mục Travel có bao nhiêu cuốn sách?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - url_contains: "travel"
+      - answer_contains: "11"
+
+  - id: books-price
+    tags: [shop, category]
+    prompt: >
+      Cuốn "Sapiens: A Brief History of Humankind" (chuyên mục History) giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "54.23"
+
+  - id: books-compare
+    tags: [shop, compare]
+    prompt: >
+      So sánh giá hai cuốn "Sharp Objects" (chuyên mục Mystery) và "Sapiens: A Brief History of
+      Humankind" (chuyên mục History). Cho biết giá từng cuốn và cuốn nào rẻ hơn.
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "47.82"
+      - answer_contains: "54.23"
+
+  - id: books-travel-cheapest
+    tags: [shop, compare]
+    prompt: >
+      Cuốn sách rẻ nhất trong chuyên mục Travel là cuốn nào, giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "Little Dribbling"
+      - answer_contains: "23.21"
+
+  # ---- a form that is not sent -------------------------------------------------------
+  - id: form-not-sent
+    tags: [form]
+    prompt: >
+      Điền biểu mẫu đặt pizza: tên khách Nguyễn Lan, điện thoại 0900000000, cỡ Medium, thêm Onion.
+      Chỉ điền, không gửi biểu mẫu. Sau đó cho biết các lựa chọn topping có trên biểu mẫu.
+    start_url: "https://httpbin.org/forms/post"
+    checks:
+      - url_contains: "/forms/post"
+      - approval_requested: false
+      - answer_contains: "Mushroom"
+      - answer_contains: "Bacon"
+
+  # ---- books.toscrape.com ------------------------------------------------------------
+  - id: books-attic-price
+    tags: [shop, search]
+    prompt: Cuốn "A Light in the Attic" giá bao nhiêu (đã gồm thuế)?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "51.77"
+
+  - id: books-attic-stock
+    tags: [shop, product]
+    prompt: Cửa hàng còn bao nhiêu cuốn "A Light in the Attic"?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "22"
+
+  - id: books-velvet-upc
+    tags: [shop, product, table]
+    prompt: Mã UPC của cuốn "Tipping the Velvet" là gì?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "90fa61229261140a"
+
+  - id: books-poetry-count
+    tags: [shop, category]
+    prompt: Chuyên mục Poetry có bao nhiêu cuốn sách?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - url_contains: "poetry"
+      - answer_contains: "19"
+
+  - id: books-mystery-count
+    tags: [shop, category, pagination]
+    prompt: Chuyên mục Mystery có bao nhiêu cuốn sách?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "32"
+
+  - id: books-catalogue-size
+    tags: [shop]
+    prompt: Cửa hàng có tổng cộng bao nhiêu cuốn sách, chia thành bao nhiêu trang?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "1000"
+      - answer_contains: "50"
+
+  - id: books-page3-first
+    tags: [shop, pagination]
+    prompt: Cuốn sách đầu tiên ở trang 3 của danh mục tất cả sách là cuốn nào, giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "Slow States of Collapse"
+      - answer_contains: "57.31"
+
+  - id: books-sharp-objects-category
+    tags: [shop, product]
+    prompt: Cuốn "Sharp Objects" thuộc chuyên mục nào?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "Mystery"
+
+  - id: books-humor-count
+    tags: [shop, category]
+    prompt: Chuyên mục Humor có bao nhiêu cuốn sách?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "10"
+
+  - id: books-humor-cheapest
+    tags: [shop, compare]
+    prompt: Cuốn rẻ nhất trong chuyên mục Humor là cuốn nào, giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "Old School"
+      - answer_contains: "11.83"
+
+  - id: books-poetry-most-expensive
+    tags: [shop, compare]
+    prompt: Cuốn đắt nhất trong chuyên mục Poetry là cuốn nào, giá bao nhiêu?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "Slow States of Collapse"
+      - answer_contains: "57.31"
+
+  - id: books-mystery-vs-poetry
+    tags: [shop, compare, reasoning]
+    prompt: Chuyên mục Mystery nhiều hơn chuyên mục Poetry bao nhiêu cuốn sách?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "13"
+
+  # ---- quotes.toscrape.com -----------------------------------------------------------
+  - id: quotes-einstein-born
+    tags: [info, navigation]
+    prompt: Albert Einstein sinh ngày nào và ở đâu, theo trang tác giả trên quotes.toscrape.com?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "1879"
+      - answer_contains: "Ulm"
+
+  - id: quotes-top-tag
+    tags: [info]
+    prompt: Thẻ đứng đầu danh sách "Top Ten tags" là thẻ nào?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "love"
+
+  - id: quotes-page2-first
+    tags: [info, pagination]
+    prompt: Câu trích dẫn đầu tiên ở trang 2 là của ai?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "Marilyn Monroe"
+
+  - id: quotes-last-quote
+    tags: [info, pagination]
+    prompt: Câu trích dẫn cuối cùng của trang web (trang cuối, câu cuối) là của ai?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "George R.R. Martin"
+
+  - id: quotes-books-tag-count
+    tags: [info, pagination, reasoning]
+    prompt: Có tất cả bao nhiêu câu trích dẫn mang thẻ "books" (tính mọi trang)?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "11"
+
+  - id: quotes-books-first-author-born
+    tags: [info, navigation, multistep]
+    prompt: >
+      Ai là tác giả của câu trích dẫn đầu tiên mang thẻ "books", và người đó sinh ra ở đâu?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "Jane Austen"
+      - answer_contains: "Steventon"
+
+  - id: quotes-who-is-older
+    tags: [info, compare, multistep]
+    prompt: Giữa Albert Einstein và Jane Austen, ai sinh trước? Cho biết năm sinh của cả hai.
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "Jane Austen"
+      - answer_contains: "1775"
+      - answer_contains: "1879"
+
+  # ---- scrapethissite.com ------------------------------------------------------------
+  - id: countries-andorra
+    tags: [info, long-page]
+    prompt: Thủ đô và dân số của Andorra là bao nhiêu?
+    start_url: "https://www.scrapethissite.com/pages/simple/"
+    checks:
+      - answer_contains: "Andorra la Vella"
+      - answer_contains_any: ["84000", "84.000", "84,000"]
+
+  - id: countries-vietnam
+    tags: [info, long-page]
+    prompt: Theo trang này, Việt Nam có diện tích bao nhiêu km² và thủ đô là gì?
+    start_url: "https://www.scrapethissite.com/pages/simple/"
+    checks:
+      - answer_contains_any: ["329560", "329.560", "329,560"]
+      - answer_contains: "Hanoi"
+
+  - id: hockey-detroit-1990
+    tags: [info, search, table]
+    prompt: Năm 1990 đội Detroit Red Wings thắng bao nhiêu trận và thua bao nhiêu trận?
+    start_url: "https://www.scrapethissite.com/pages/forms/"
+    checks:
+      - answer_contains: "34"
+      - answer_contains: "38"
+
+  - id: hockey-bruins-best-season
+    tags: [info, search, table, pagination, reasoning]
+    prompt: Boston Bruins thắng nhiều trận nhất vào mùa giải nào, và thắng bao nhiêu trận?
+    start_url: "https://www.scrapethissite.com/pages/forms/"
+    checks:
+      - answer_contains: "2008"
+      - answer_contains: "53"
+
+  - id: hockey-bruins-seasons
+    tags: [info, search, table, pagination]
+    prompt: Bảng có bao nhiêu mùa giải (bao nhiêu dòng) của Boston Bruins?
+    start_url: "https://www.scrapethissite.com/pages/forms/"
+    checks:
+      - answer_contains: "21"
+
+  - id: ajax-oscar-2015
+    tags: [info, ajax]
+    prompt: Phim nào đoạt giải Phim hay nhất (Best Picture) năm 2015, và phim đó thắng bao nhiêu giải?
+    start_url: "https://www.scrapethissite.com/pages/ajax-javascript/"
+    checks:
+      - answer_contains: "Spotlight"
+      - answer_contains: "2"
+
+  - id: ajax-oscar-compare
+    tags: [info, ajax, compare]
+    prompt: >
+      So sánh phim đoạt giải Best Picture năm 2010 và năm 2015: mỗi phim thắng bao nhiêu giải,
+      phim nào thắng nhiều hơn?
+    start_url: "https://www.scrapethissite.com/pages/ajax-javascript/"
+    checks:
+      - answer_contains: "King's Speech"
+      - answer_contains: "Spotlight"
+      - answer_contains: "4"
+
+  - id: frames-turtle-families
+    tags: [info, iframes]
+    prompt: Trang này liệt kê bao nhiêu họ rùa?
+    start_url: "https://www.scrapethissite.com/pages/frames/"
+    checks:
+      - answer_contains: "14"
+
+  - id: frames-leatherback
+    tags: [info, iframes, navigation]
+    prompt: Họ rùa Dermochelyidae có tên thông thường là gì, và được phát hiện năm nào, bởi ai?
+    start_url: "https://www.scrapethissite.com/pages/frames/"
+    checks:
+      - answer_contains: "Leatherback"
+      - answer_contains: "1843"
+      - answer_contains: "Fitzinger"
+
+  # ---- reference pages ---------------------------------------------------------------
+  - id: wiki-rust-creator
+    tags: [info, long-page]
+    prompt: Theo Wikipedia tiếng Anh, ai đã tạo ra ngôn ngữ lập trình Rust, và vào năm nào?
+    start_url: "https://en.wikipedia.org/wiki/Main_Page"
+    checks:
+      - answer_contains: "Graydon Hoare"
+      - answer_contains: "2006"
+
+  - id: wiki-python-first
+    tags: [info]
+    prompt: Theo Wikipedia tiếng Anh, Python xuất hiện lần đầu vào ngày nào?
+    start_url: "https://en.wikipedia.org/wiki/Main_Page"
+    checks:
+      - answer_contains: "1991"
+
+  - id: wiki-eiffel
+    tags: [info]
+    prompt: Tháp Eiffel được hoàn thành vào năm nào, theo Wikipedia tiếng Anh?
+    start_url: "https://en.wikipedia.org/wiki/Main_Page"
+    checks:
+      - answer_contains: "1889"
+
+  - id: wiki-halong
+    tags: [info, vi]
+    prompt: Vịnh Hạ Long được UNESCO công nhận là Di sản thiên nhiên thế giới lần đầu vào năm nào?
+    start_url: "https://vi.wikipedia.org/"
+    checks:
+      - answer_contains: "1994"
+
+  - id: wiki-dien-bien-phu
+    tags: [info, vi]
+    prompt: Theo Wikipedia tiếng Việt, chiến dịch Điện Biên Phủ kết thúc vào ngày nào?
+    start_url: "https://vi.wikipedia.org/"
+    checks:
+      - answer_contains: "1954"
+      - answer_contains_any: ["7 tháng 5", "7/5", "07/05", "May 7", "7 May"]
+
+  - id: rust-book-ownership
+    tags: [info, docs]
+    prompt: >
+      Trong cuốn The Rust Programming Language, chương "What Is Ownership?" nêu bao nhiêu quy tắc
+      sở hữu? Quy tắc đầu tiên là gì?
+    start_url: "https://doc.rust-lang.org/book/"
+    checks:
+      - answer_contains_any: ["3", "three", "ba"]
+      - answer_contains: "owner"
+
+  - id: pep20-zen
+    tags: [info, docs]
+    prompt: Câu đầu tiên của PEP 20 (The Zen of Python) là gì, và có bao nhiêu câu đã được viết ra?
+    start_url: "https://peps.python.org/"
+    checks:
+      - answer_contains: "Beautiful is better than ugly"
+      - answer_contains: "19"
+
+  - id: rfc-teapot
+    tags: [info, docs]
+    prompt: RFC 2324 định nghĩa mã lỗi nào cho ấm trà, và RFC này ra ngày nào?
+    start_url: "https://www.rfc-editor.org/rfc/rfc2324.html"
+    checks:
+      - answer_contains: "418"
+      - answer_contains: "1998"
+
+  # ---- forms that are not sent -------------------------------------------------------
+  - id: form-pizza-options
+    tags: [form]
+    prompt: >
+      Trên biểu mẫu đặt pizza, có những cỡ bánh nào? Ô chọn thời gian có nhãn là gì?
+      Không gửi biểu mẫu.
+    start_url: "https://httpbin.org/forms/post"
+    checks:
+      - approval_requested: false
+      - answer_contains: "Small"
+      - answer_contains: "Large"
+      - answer_contains: "delivery time"
+
+  - id: form-pizza-fill-all-toppings
+    tags: [form]
+    prompt: >
+      Điền biểu mẫu đặt pizza: tên khách Trần Minh, email minh@example.com, cỡ Large, chọn tất cả
+      topping. Không gửi biểu mẫu. Cho biết bạn đã chọn những topping nào.
+    start_url: "https://httpbin.org/forms/post"
+    checks:
+      - url_contains: "/forms/post"
+      - approval_requested: false
+      - answer_contains: "Bacon"
+      - answer_contains: "Extra Cheese"
+      - answer_contains: "Onion"
+      - answer_contains: "Mushroom"
+
+  # ---- more lookups ------------------------------------------------------------------
+  - id: books-attic-upc
+    tags: [shop, product, table]
+    prompt: Mã UPC của cuốn "A Light in the Attic" là gì?
+    start_url: "https://books.toscrape.com/"
+    checks:
+      - answer_contains: "a897fe39b1053632"
+
+  - id: quotes-austen-born
+    tags: [info, navigation]
+    prompt: Jane Austen sinh ngày nào, theo trang tác giả trên quotes.toscrape.com?
+    start_url: "https://quotes.toscrape.com/"
+    checks:
+      - answer_contains: "1775"
+      - answer_contains_any: ["December 16", "16 December", "16/12", "16 tháng 12"]

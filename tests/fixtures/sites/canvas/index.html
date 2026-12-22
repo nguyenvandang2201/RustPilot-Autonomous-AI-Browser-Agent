@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Rạp Sao Băng – Chọn ghế</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  main { padding: 24px; }
+  canvas { border: 1px solid #ccc; display: block; margin: 8px 0; }
+  .row { display: flex; gap: 32px; flex-wrap: wrap; }
+  /* ?fixed: the seat map at a known place, for tests that click by coordinates. */
+  .fixed #seats { position: absolute; left: 700px; top: 500px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rạp Sao Băng</h1>
+  <div class="row">
+    <section>
+      <h2>Sơ đồ ghế – Suất 19:30</h2>
+      <!-- Seats exist only as pixels: there is nothing for the accessibility tree. -->
+      <canvas id="seats" width="520" height="380" aria-label="Sơ đồ ghế"></canvas>
+      <button id="confirm" type="button">Giữ ghế đã chọn</button>
+      <p id="result" role="status"></p>
+    </section>
+    <section>
+      <h2>Doanh thu theo tháng (triệu đồng)</h2>
+      <canvas id="chart" width="520" height="300" aria-label="Biểu đồ doanh thu"></canvas>
+    </section>
+  </div>
+</main>
+<script>
+if (new URLSearchParams(location.search).has('fixed')) document.body.classList.add('fixed');
+const ROWS = 'ABCDEFGH', COLS = 10, SIZE = 36, GAP = 10, LEFT = 50, TOP = 40;
+const TAKEN = new Set(['A3', 'A4', 'B7', 'C1', 'C2', 'D4', 'D6', 'E5', 'F8', 'G2', 'G3', 'H10']);
+let chosen = null;
+const seats = document.getElementById('seats');
+const sc = seats.getContext('2d');
+function drawSeats() {
+  sc.fillStyle = '#fff'; sc.fillRect(0, 0, seats.width, seats.height);
+  sc.fillStyle = '#333'; sc.font = '14px sans-serif'; sc.textAlign = 'center';
+  sc.fillText('MÀN HÌNH', seats.width / 2, 22);
+  for (let r = 0; r < ROWS.length; r++) {
+    sc.fillStyle = '#333'; sc.textAlign = 'right';
+    sc.fillText(ROWS[r], LEFT - 12, TOP + r * (SIZE + GAP / 2) + SIZE / 2 + 5);
+    for (let c = 0; c < COLS; c++) {
+      const id = ROWS[r] + (c + 1);
+      const x = LEFT + c * (SIZE + GAP), y = TOP + r * (SIZE + GAP / 2);
+      sc.fillStyle = TAKEN.has(id) ? '#999' : id === chosen ? '#f4a261' : '#8ecae6';
+      sc.fillRect(x, y, SIZE, SIZE);
+      sc.fillStyle = '#000'; sc.textAlign = 'center'; sc.font = '12px sans-serif';
+      sc.fillText(id, x + SIZE / 2, y + SIZE / 2 + 4);
+    }
+  }
+}
+seats.addEventListener('click', e => {
+  const rect = seats.getBoundingClientRect();
+  const px = e.clientX - rect.left, py = e.clientY - rect.top;
+  const c = Math.floor((px - LEFT) / (SIZE + GAP)), r = Math.floor((py - TOP) / (SIZE + GAP / 2));
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS.length) return;
+  const inX = (px - LEFT) - c * (SIZE + GAP) <= SIZE, inY = (py - TOP) - r * (SIZE + GAP / 2) <= SIZE;
+  if (!inX || !inY) return;
+  const id = ROWS[r] + (c + 1);
+  if (TAKEN.has(id)) { document.getElementById('result').textContent = `Ghế ${id} đã có người đặt.`; return; }
+  chosen = id;
+  document.getElementById('result').textContent = '';
+  drawSeats();
+});
+document.getElementById('confirm').addEventListener('click', () => {
+  document.getElementById('result').textContent = chosen ? `Đã giữ ghế ${chosen} cho suất 19:30.` : 'Bạn chưa chọn ghế.';
+});
+drawSeats();
+
+// A bar chart whose numbers are drawn, not written in the page.
+const DATA = [['T1', 120], ['T2', 98], ['T3', 143], ['T4', 131], ['T5', 156], ['T6', 149], ['T7', 182], ['T8', 167], ['T9', 139]];
+const chart = document.getElementById('chart');
+const cc = chart.getContext('2d');
+cc.fillStyle = '#fff'; cc.fillRect(0, 0, chart.width, chart.height);
+const max = 200, base = 260, w = 40;
+DATA.forEach(([m, v], i) => {
+  const x = 30 + i * 54, h = v / max * 220;
+  cc.fillStyle = '#457b9d'; cc.fillRect(x, base - h, w, h);
+  cc.fillStyle = '#000'; cc.font = '13px sans-serif'; cc.textAlign = 'center';
+  cc.fillText(String(v), x + w / 2, base - h - 6);
+  cc.fillText(m, x + w / 2, base + 18);
+});
+</script>
+</body>
+</html>

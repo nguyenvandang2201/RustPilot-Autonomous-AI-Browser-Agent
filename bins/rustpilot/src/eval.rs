@@ -5,6 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::console::Progress;
+use crate::report::{self, RunRecord};
+use crate::run::{Common, chrome, download_dir, features, judge, llm};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use clap::Args;
@@ -14,10 +17,6 @@ use rp_core::{ApprovalRequest, Approver, Human, Limits, TaskId, TaskSpec, TaskSt
 use rp_policy::{PolicyConfig, RulePolicy};
 use rp_testkit::suite::loosely_contains;
 use rp_testkit::{Check, FixtureServer, Suite, SuiteTask, fixtures_dir};
-use serde_json::json;
-
-use crate::console::Progress;
-use crate::run::{Common, chrome, download_dir, judge, llm};
 
 #[derive(Debug, Args)]
 pub struct EvalArgs {
@@ -30,8 +29,8 @@ pub struct EvalArgs {
     /// Only tasks with this tag.
     #[arg(long)]
     pub tag: Option<String>,
-    /// Run every task this many times.
-    #[arg(long, default_value_t = 1)]
+    /// Run the suite this many times (`--runs 3` gives a mean over three runs).
+    #[arg(long, visible_alias = "runs", default_value_t = 1)]
     pub repeat: u32,
     /// Cost budget per task in USD.
     #[arg(long, default_value_t = 1.0)]
@@ -72,17 +71,6 @@ impl Human for SuiteUser {
     async fn ask(&self, _q: &str) -> Option<String> {
         self.answer.clone()
     }
-}
-
-struct Outcome {
-    id: String,
-    passed: bool,
-    status: TaskStatus,
-    failed_checks: Vec<String>,
-    steps: u32,
-    cost: f64,
-    secs: f64,
-    trace: PathBuf,
 }
 
 async fn check_all(
@@ -136,7 +124,7 @@ async fn run_one(
     task: &SuiteTask,
     base: Option<&str>,
     attempt: u32,
-) -> anyhow::Result<Outcome> {
+) -> anyhow::Result<RunRecord> {
     let started = Instant::now();
     let cassette = |dir: &PathBuf| dir.join(format!("{}-{attempt}.jsonl", task.id));
     let record = args.record_dir.as_ref().map(cassette);
@@ -168,6 +156,7 @@ async fn run_one(
 
     let task_id = TaskId::new();
     let trace = Arc::new(TraceWriter::create(&args.common.runs_dir, task_id)?);
+    let (session_features, options) = features(&args.common, &llm)?;
     let browser = Browser::launch(&chrome(&args.common)).await?;
     let result = async {
         let mut session = browser
@@ -175,6 +164,7 @@ async fn run_one(
                 policy: Arc::new(RulePolicy::new(policy)),
                 approver: user.clone(),
                 download_dir: download_dir(&trace),
+                features: session_features,
             })
             .await?;
         let deps = AgentDeps {
@@ -195,6 +185,7 @@ async fn run_one(
             },
             trace: Some(trace.clone()),
             control: None,
+            options,
         };
         let r = run_task_with_id(task_id, &spec, &mut session, &deps).await;
         let answer = r.answer.clone().unwrap_or_default();
@@ -205,15 +196,18 @@ async fn run_one(
     .await;
     browser.shutdown().await;
     let (r, failed_checks) = result?;
-    Ok(Outcome {
+    Ok(RunRecord {
         id: task.id.clone(),
+        run: attempt,
         passed: failed_checks.is_empty(),
         status: r.status,
         failed_checks,
         steps: r.steps,
-        cost: r.usage.cost_usd,
-        secs: started.elapsed().as_secs_f64(),
-        trace: trace.dir().to_owned(),
+        usage: r.usage,
+        stats: r.stats,
+        seconds: started.elapsed().as_secs_f64(),
+        trace: trace.dir().display().to_string(),
+        harness_error: None,
     })
 }
 
@@ -243,65 +237,70 @@ pub async fn eval(args: EvalArgs) -> anyhow::Result<bool> {
             eprint!("{:<28} ", task.id);
             let o = match run_one(&args, &suite, task, base.as_deref(), attempt).await {
                 Ok(o) => o,
-                Err(e) => Outcome {
+                Err(e) => RunRecord {
                     id: task.id.clone(),
+                    run: attempt,
                     passed: false,
-                    status: TaskStatus::Failed {
-                        reason: rp_core::FailureKind::LlmError {
-                            detail: format!("{e:#}"),
-                        },
-                    },
-                    failed_checks: vec![format!("harness error: {e:#}")],
+                    status: TaskStatus::Running,
+                    failed_checks: Vec::new(),
                     steps: 0,
-                    cost: 0.0,
-                    secs: 0.0,
-                    trace: PathBuf::new(),
+                    usage: rp_llm::Usage::default(),
+                    stats: rp_agent::RunStats::default(),
+                    seconds: 0.0,
+                    trace: String::new(),
+                    harness_error: Some(format!("{e:#}")),
                 },
             };
             eprintln!(
                 "{} {:>2} bước {:>6.1}s ${:.4}{}",
                 if o.passed { "ĐẠT  " } else { "TRƯỢT" },
                 o.steps,
-                o.secs,
-                o.cost,
+                o.seconds,
+                o.usage.cost_usd,
                 if o.passed {
                     String::new()
                 } else {
-                    format!("  {}", o.failed_checks.join("; "))
+                    format!(
+                        "  [{}] {}",
+                        report::failure_class(&o),
+                        o.harness_error
+                            .clone()
+                            .unwrap_or_else(|| o.failed_checks.join("; "))
+                    )
                 }
             );
             outcomes.push(o);
         }
     }
 
-    let passed = outcomes.iter().filter(|o| o.passed).count();
-    let rate = passed as f64 / outcomes.len() as f64;
-    let cost: f64 = outcomes.iter().map(|o| o.cost).sum();
+    let model = args
+        .common
+        .model_profile
+        .clone()
+        .unwrap_or_else(|| "default".into());
+    let summary = report::summarize(&suite.name, &model, args.repeat, &outcomes);
     eprintln!();
     eprintln!(
-        "{}: {passed}/{} đạt ({:.0}%), tổng chi phí ≈ ${cost:.2}",
+        "{}: {}/{} đạt ({:.0}%, khoảng tin cậy 95% {:.0}–{:.0}%), tổng chi phí ≈ ${:.2}",
         suite.name,
-        outcomes.len(),
-        rate * 100.0
+        summary.passed,
+        summary.total,
+        summary.success_rate * 100.0,
+        summary.ci95.0 * 100.0,
+        summary.ci95.1 * 100.0,
+        summary.cost_usd
     );
 
-    let report = json!({
-        "suite": suite.name,
-        "passed": passed,
-        "total": outcomes.len(),
-        "success_rate": rate,
-        "cost_usd": cost,
-        "tasks": outcomes.iter().map(|o| json!({
-            "id": o.id, "passed": o.passed, "status": o.status, "failed_checks": o.failed_checks,
-            "steps": o.steps, "cost_usd": o.cost, "seconds": o.secs, "trace": o.trace,
-        })).collect::<Vec<_>>(),
-    });
+    let report = serde_json::json!({ "summary": summary, "runs": outcomes });
     std::fs::create_dir_all(&args.common.runs_dir)?;
-    let path = args
+    let stem = args
         .common
         .runs_dir
-        .join(format!("eval-{}-{}.json", suite.name, TaskId::new()));
-    std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
-    eprintln!("Báo cáo: {}", path.display());
-    Ok(args.min_success.is_none_or(|m| rate >= m))
+        .join(format!("eval-{}-{}", suite.name, TaskId::new()));
+    let json_path = stem.with_extension("json");
+    std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)?;
+    let md_path = stem.with_extension("md");
+    std::fs::write(&md_path, report::markdown(&summary, &outcomes))?;
+    eprintln!("Báo cáo: {} và {}", json_path.display(), md_path.display());
+    Ok(args.min_success.is_none_or(|m| summary.success_rate >= m))
 }

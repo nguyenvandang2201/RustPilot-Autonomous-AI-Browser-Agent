@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Khung hỗ trợ ở vị trí cố định</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  #support { position: absolute; left: 100px; top: 100px; width: 360px; height: 260px; border: 0; }
+</style>
+</head>
+<body>
+<h1>Hỗ trợ</h1>
+<!-- For tests: a frame from another site at a known place. -->
+<iframe id="support" title="Hỗ trợ khách hàng"></iframe>
+<p id="out" style="position:absolute; top: 400px; left: 100px"></p>
+<script>
+  const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  document.getElementById('support').src =
+    `${location.protocol}//${other}:${location.port}/iframes/widget.html`;
+  addEventListener('message', e => {
+    if (e.data && e.data.hoursShown) document.getElementById('out').textContent = 'Khung hỗ trợ đã mở giờ làm việc.';
+  });
+</script>
+</body>
+</html>

@@ -254,6 +254,62 @@ async fn artifacts_are_content_addressed_and_survive_a_restart() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Plan, Phase 3: screenshots are deleted per task and after the retention period.
+#[tokio::test]
+async fn screenshots_can_be_deleted_per_task_and_by_age() {
+    let (s, dir) = store().await;
+    let (a, b) = (TaskId::new(), TaskId::new());
+    s.create_task(a, &spec("a"), 1).await.unwrap();
+    s.create_task(b, &spec("b"), 1).await.unwrap();
+    let shared = b"\xFF\xD8same\xFF\xD9";
+    let a1 = s
+        .put_artifact(Some(a), "screenshot", "image/jpeg", shared)
+        .await
+        .unwrap();
+    let b1 = s
+        .put_artifact(Some(b), "screenshot", "image/jpeg", shared)
+        .await
+        .unwrap();
+    let b2 = s
+        .put_artifact(
+            Some(b),
+            "screenshot",
+            "image/jpeg",
+            b"\xFF\xD8other\xFF\xD9",
+        )
+        .await
+        .unwrap();
+    s.set_screenshot(a, 1, &a1).await.unwrap();
+    s.set_screenshot(b, 1, &b1).await.unwrap();
+    s.set_screenshot(b, 2, &b2).await.unwrap();
+    let shared_path = s.artifact(&a1).await.unwrap().unwrap().path;
+
+    assert_eq!(s.delete_screenshots(Some(a), None).await.unwrap(), 1);
+    assert!(s.screenshot(a, 1).await.unwrap().is_none());
+    assert!(
+        shared_path.exists(),
+        "task b still uses the same content, so the file stays"
+    );
+    assert!(s.screenshot(b, 1).await.unwrap().is_some());
+
+    // Nothing is older than the start of time; everything is older than the far future.
+    assert_eq!(s.delete_screenshots(None, Some(0)).await.unwrap(), 0);
+    assert_eq!(
+        s.delete_screenshots(None, Some(u64::MAX / 2))
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(s.screenshot(b, 2).await.unwrap().is_none());
+    assert!(!shared_path.exists());
+    assert_eq!(
+        s.steps(b).await.unwrap().len(),
+        2,
+        "the steps themselves are kept"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Plan, Phase 2: at least 2,000 events per second in batches (WAL on disk).
 #[tokio::test]
 async fn batched_writes_are_fast() {

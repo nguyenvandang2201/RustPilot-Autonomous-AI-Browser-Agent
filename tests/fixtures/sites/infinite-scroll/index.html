@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Việc Tốt – Bảng tin tuyển dụng</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  main { padding: 24px; max-width: 760px; }
+  article { border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; min-height: 90px; }
+  article h2 { margin: 0 0 6px; font-size: 18px; }
+  #more { text-align: center; color: #666; padding: 24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bảng tin tuyển dụng</h1>
+  <p>Tin mới được tải thêm khi bạn cuộn xuống.</p>
+  <div id="feed" role="feed" aria-busy="false"></div>
+  <div id="more">Đang tải thêm…</div>
+</main>
+<script>
+// 57 posts, generated deterministically. Ten are shown at first; ten more load (after a
+// delay) each time the bottom of the list comes into view.
+const TITLES = ['Nhân viên kinh doanh', 'Lập trình viên Java', 'Kế toán tổng hợp', 'Thiết kế đồ hoạ', 'Chăm sóc khách hàng', 'Kỹ sư kiểm thử', 'Chuyên viên nhân sự', 'Lập trình viên Rust', 'Quản lý kho', 'Biên tập viên'];
+const COMPANIES = ['Hưng Thịnh', 'Bình Minh', 'Đại Việt', 'Phương Nam', 'Ánh Dương', 'Trường An', 'Hoà Phát Số', 'Gia Khang'];
+const CITIES = ['Hà Nội', 'TP. Hồ Chí Minh', 'Đà Nẵng', 'Cần Thơ', 'Từ xa'];
+const POSTS = [];
+for (let i = 1; i <= 57; i++) {
+  const low = 8 + (i * 7) % 20;
+  POSTS.push({
+    n: i,
+    title: TITLES[(i * 3) % TITLES.length],
+    company: COMPANIES[(i * 5) % COMPANIES.length],
+    city: CITIES[i % CITIES.length],
+    salary: `${low}–${low + 6} triệu`,
+  });
+}
+POSTS[37] = { n: 38, title: 'Kỹ sư dữ liệu', company: 'Sao Mai', city: 'Hà Nội', salary: '35–45 triệu' };
+POSTS[56] = { n: 57, title: 'Trưởng nhóm vận hành', company: 'Thiên Long Logistics', city: 'Đà Nẵng', salary: '25–30 triệu' };
+
+const feed = document.getElementById('feed');
+const more = document.getElementById('more');
+let shown = 0, loading = false;
+function load() {
+  if (loading || shown >= POSTS.length) return;
+  loading = true; feed.setAttribute('aria-busy', 'true');
+  setTimeout(() => {
+    for (const p of POSTS.slice(shown, shown + 10)) {
+      const a = document.createElement('article');
+      a.setAttribute('aria-posinset', p.n); a.setAttribute('aria-setsize', '-1');
+      a.innerHTML = `<h2>${p.title}</h2><p>${p.company} · ${p.city}</p><p>Mức lương: ${p.salary}</p>`;
+      feed.appendChild(a);
+    }
+    shown = Math.min(shown + 10, POSTS.length);
+    loading = false; feed.setAttribute('aria-busy', 'false');
+    if (shown >= POSTS.length) { more.textContent = 'Đã hết tin.'; observer.disconnect(); }
+    // Load again at once if the sentinel is still in view (a tall window).
+    else if (more.getBoundingClientRect().top < innerHeight) load();
+  }, shown === 0 ? 0 : 500);
+}
+const observer = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) load(); });
+observer.observe(more);
+load();
+</script>
+</body>
+</html>

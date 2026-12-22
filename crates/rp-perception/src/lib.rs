@@ -10,15 +10,22 @@
 //! button "Tìm" [ref_3]
 //! ```
 
+pub mod diff;
 pub mod find;
+pub mod frames;
 pub mod normalize;
 pub mod raw;
 pub mod refs;
 pub mod serialize;
+pub mod som;
 pub mod tree;
+pub mod vision;
 
-pub use find::find;
+pub use diff::{PageDiff, PageDigest};
+pub use find::{candidates, find, format_picked};
+pub use frames::{FrameBox, frame_at};
 pub use raw::{RawAxNode, RawDomNode, RawSnapshot, Rect, Viewport};
 pub use refs::RefRegistry;
 pub use serialize::{MAX_OUTPUT_CHARS, ReadOptions, read_page};
 pub use tree::{Element, PageTree};
+pub use vision::{ImageError, ImageScale};

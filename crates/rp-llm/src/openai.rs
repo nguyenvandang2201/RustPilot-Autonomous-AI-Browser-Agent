@@ -49,7 +49,13 @@ async fn post(p: &OpenAiProvider, body: &Value) -> Result<Value, LlmError> {
     if let Some(key) = &p.api_key {
         req = req.bearer_auth(key);
     }
-    let resp = req.send().await.map_err(|e| LlmError::Api(e.to_string()))?;
+    let resp = req.send().await.map_err(|e| {
+        if e.is_timeout() || e.is_connect() || e.is_request() {
+            LlmError::Retryable(e.to_string())
+        } else {
+            LlmError::Api(e.to_string())
+        }
+    })?;
     let status = resp.status();
     let text = resp
         .text()
@@ -57,7 +63,14 @@ async fn post(p: &OpenAiProvider, body: &Value) -> Result<Value, LlmError> {
         .map_err(|e| LlmError::Api(e.to_string()))?;
     if !status.is_success() {
         let excerpt: String = text.chars().take(500).collect();
-        return Err(LlmError::Api(format!("HTTP {status}: {excerpt}")));
+        let msg = format!("HTTP {status}: {excerpt}");
+        return Err(
+            if status.as_u16() == 429 || status.as_u16() == 408 || status.is_server_error() {
+                LlmError::Retryable(msg)
+            } else {
+                LlmError::Api(msg)
+            },
+        );
     }
     serde_json::from_str(&text).map_err(|e| LlmError::Decode(e.to_string()))
 }
@@ -182,6 +195,7 @@ impl LlmSession for OpenAiSession {
             usage: usage_of(&v),
             model: v["model"].as_str().unwrap_or(&self.model).to_owned(),
             fell_back: false,
+            compacted: false,
         })
     }
 

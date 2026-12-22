@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Giao Nhanh – Cổng vận chuyển</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  main { padding: 24px; max-width: 980px; }
+  .row { display: flex; gap: 24px; align-items: flex-start; }
+  iframe { border: 1px solid #bbb; border-radius: 6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Giao Nhanh</h1>
+  <p>Tính phí vận chuyển và liên hệ tổng đài ngay trên trang này.</p>
+  <div class="row">
+    <section>
+      <h2>Bảng tính phí</h2>
+      <!-- Same origin as this page. -->
+      <iframe id="calc" title="Bảng tính phí vận chuyển" src="calc.html" width="460" height="420"></iframe>
+    </section>
+    <section>
+      <h2>Hỗ trợ</h2>
+      <!-- Another origin: 127.0.0.1 and localhost are different sites, so Chrome runs this
+           frame in its own process. -->
+      <iframe id="support" title="Hỗ trợ khách hàng" width="360" height="260"></iframe>
+    </section>
+  </div>
+</main>
+<script>
+  const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  document.getElementById('support').src =
+    `${location.protocol}//${other}:${location.port}/iframes/widget.html`;
+</script>
+</body>
+</html>

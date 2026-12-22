@@ -119,6 +119,12 @@ pub fn apply_event(steps: &mut Vec<StepView>, env: &EventEnvelope) -> Option<u32
             step_mut(steps, *step, ts).notes.push(text.clone());
             Some(*step)
         }
+        TaskEvent::PlanUpdated { step, plan } => {
+            step_mut(steps, *step, ts)
+                .notes
+                .push(format!("Plan:\n{}", plan.render()));
+            Some(*step)
+        }
         TaskEvent::TaskStarted { .. }
         | TaskEvent::ApprovalRequested { .. }
         | TaskEvent::Paused { .. }
