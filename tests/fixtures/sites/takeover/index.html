@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Takeover</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  #pad { position: fixed; inset: 0 0 60px 0; background: #eef; border: 0; font-size: 2rem; }
+  #text { position: fixed; left: 0; right: 0; bottom: 0; height: 60px; font-size: 1.5rem; }
+</style>
+</head>
+<body>
+<button id="pad">clicks: <span id="n">0</span></button>
+<input id="text" aria-label="Text">
+<script>
+let n = 0;
+document.getElementById("pad").addEventListener("click", () => {
+  n += 1;
+  document.getElementById("n").textContent = String(n);
+});
+</script>
+</body>
+</html>

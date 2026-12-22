@@ -1,5 +1,7 @@
-//! RustPilot command-line interface: `run`, `eval`, `serve`, `memory`, `gc` and `doctor`.
+//! RustPilot command-line interface: `run`, `eval`, `serve`, `user`, `token`, `secret`,
+//! `audit`, `memory`, `gc` and `doctor`.
 
+mod admin;
 mod console;
 mod doctor;
 mod eval;
@@ -34,21 +36,47 @@ enum Command {
     Memory(housekeeping::MemoryCommand),
     /// Delete screenshots older than the retention period from run traces.
     Gc(housekeeping::GcArgs),
+    /// Accounts that can sign in to the server.
+    #[command(subcommand)]
+    User(admin::UserCommand),
+    /// API tokens for scripts.
+    #[command(subcommand)]
+    Token(admin::TokenCommand),
+    /// Secrets the agent can type without seeing them (`{{secret:NAME}}`).
+    #[command(subcommand)]
+    Secret(admin::SecretCommand),
+    /// Check or export the audit log.
+    #[command(subcommand)]
+    Audit(admin::AuditCommand),
 }
 
 fn main() -> ExitCode {
+    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    // The DevTools messages carry typed secrets and page contents.
+    let log_cdp = std::env::var_os("RP_LOG_CDP").is_some_and(|v| v == "1");
+    if !log_cdp {
+        for d in rp_browser::QUIET_CDP_LOGS {
+            if let Ok(d) = d.parse() {
+                filter = filter.add_directive(d);
+            }
+        }
+    }
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+    if log_cdp {
+        eprintln!(
+            "warning: RP_LOG_CDP=1: DevTools messages are logged, including typed secrets and page contents"
+        );
+    }
     let cli = Cli::parse();
     let command = match cli.command {
         Command::Doctor(args) => return doctor::run(&args),
         Command::Memory(cmd) => return report(housekeeping::memory(&cmd)),
         Command::Gc(args) => return report(housekeeping::gc(&args)),
+        Command::Secret(cmd) => return report(admin::secret(cmd)),
         other => other,
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -66,7 +94,12 @@ fn main() -> ExitCode {
             Command::Run(args) => run::run(args).await,
             Command::Eval(args) => eval::eval(args).await,
             Command::Serve(args) => serve::serve(args).await,
-            Command::Doctor(_) | Command::Memory(_) | Command::Gc(_) => Ok(true),
+            Command::User(cmd) => admin::user(cmd).await,
+            Command::Token(cmd) => admin::token(cmd).await,
+            Command::Audit(cmd) => admin::audit(cmd).await,
+            Command::Doctor(_) | Command::Memory(_) | Command::Gc(_) | Command::Secret(_) => {
+                Ok(true)
+            }
         }
     });
     report(result)

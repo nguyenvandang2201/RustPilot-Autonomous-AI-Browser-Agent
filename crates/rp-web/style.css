@@ -129,3 +129,23 @@ textarea { resize: vertical; }
 .approval.no { background: #fdecea; color: var(--bad); }
 .dur { color: var(--muted); font-size: 0.8rem; margin-left: auto; }
 .notes { color: var(--warn); font-size: 0.85rem; margin: 0.3rem 0 0; padding-left: 1.2rem; }
+
+/* Phase 4: sign-in, approvals, takeover */
+.top .who { margin-left: auto; color: var(--muted); display: flex; gap: 0.5rem; align-items: center; }
+button.link { background: none; border: none; color: inherit; text-decoration: underline; cursor: pointer; padding: 0; }
+.login { max-width: 22rem; margin: 3rem auto; }
+.login form { display: flex; flex-direction: column; gap: 0.75rem; }
+.field { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.9rem; color: var(--muted); }
+.field input, .field textarea { font: inherit; padding: 0.4rem 0.5rem; border: 1px solid #d0d5dd; border-radius: 6px; color: #111; }
+.muted { color: var(--muted); }
+.approval-box { flex-wrap: wrap; align-items: flex-start; }
+.approval-box .approval-shot { width: 320px; max-width: 100%; border-radius: 6px; border: 1px solid #ddd; }
+.approval-box .approval-text { flex: 1; min-width: 16rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.approval-box .left { font-size: 0.85rem; color: #b54708; }
+.risk { margin-left: 0.5rem; font-size: 0.75rem; padding: 0.1rem 0.4rem; border-radius: 4px; background: #fff3cd; }
+.risk.risk-high { background: #f8d7da; }
+.inbox-item { margin-bottom: 1.25rem; }
+.takeover-note { background: #e8f1ff; border: 1px solid #b6d0f7; border-radius: 8px; padding: 0.5rem 0.75rem; }
+.screen.driving { outline: 3px solid #1d6ff2; }
+.screen.driving .frame { cursor: crosshair; }
+.frame:focus { outline: none; }

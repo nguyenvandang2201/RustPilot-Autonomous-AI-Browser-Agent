@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rp_agent::{AcceptAll, AgentDeps, TraceWriter, run_task_with_id};
-use rp_browser::{Browser, ChromeConfig, Session, SessionOptions};
+use rp_browser::{Browser, ChromeConfig, Session, SessionFeatures, SessionOptions};
 use rp_core::{ApprovalRequest, Approver, FailureKind, Limits, TaskId, TaskSpec, TaskStatus};
 use rp_llm::ModelSettings;
 use rp_policy::{PolicyConfig, RulePolicy};
@@ -29,9 +29,9 @@ struct CountingApprover {
 
 #[async_trait]
 impl Approver for CountingApprover {
-    async fn approve(&self, _r: &ApprovalRequest) -> bool {
+    async fn approve(&self, _r: &ApprovalRequest) -> rp_core::ApprovalAnswer {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        self.answer
+        rp_core::ApprovalAnswer::of(self.answer)
     }
 }
 
@@ -45,6 +45,10 @@ struct Env {
 
 impl Env {
     async fn new(approve: bool) -> Self {
+        Self::with(approve, SessionFeatures::default()).await
+    }
+
+    async fn with(approve: bool, features: SessionFeatures) -> Self {
         let server = FixtureServer::start(fixtures_dir()).await.unwrap();
         let cfg = ChromeConfig {
             no_sandbox: std::env::var_os("RP_CHROME_NO_SANDBOX").is_some(),
@@ -61,7 +65,7 @@ impl Env {
                 policy: Arc::new(RulePolicy::new(PolicyConfig::load("test").unwrap())),
                 approver: approver.clone(),
                 download_dir: root.join("downloads"),
-                features: Default::default(),
+                features,
             })
             .await
             .unwrap();
@@ -340,5 +344,131 @@ async fn a_chrome_crash_fails_the_task_cleanly() {
         "{status:?}"
     );
     browser.shutdown().await;
+    env.finish().await;
+}
+
+/// Everything the process logs, at every level.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every file under `dir`, as text.
+fn files_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                out.push((p, String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn a_secret_never_reaches_the_transcript_events_trace_or_logs() {
+    use secrecy::SecretString;
+
+    const SECRET: &str = "demo123";
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        // Everything at trace level, with the same limits as the binaries.
+        .with_env_filter(tracing_subscriber::EnvFilter::new(format!(
+            "trace,{}",
+            rp_browser::QUIET_CDP_LOGS.join(",")
+        )))
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let vault_dir = tempfile::tempdir().unwrap();
+    let pass = SecretString::from("a passphrase for this test".to_owned());
+    let mut vault = rp_policy::Vault::create(&vault_dir.path().join("v.vault"), &pass).unwrap();
+    vault
+        .set(
+            "club",
+            &SecretString::from(SECRET.to_owned()),
+            &["127.0.0.1".to_owned()],
+        )
+        .unwrap();
+    let mut env = Env::with(
+        true,
+        SessionFeatures {
+            secrets: Some(Arc::new(vault)),
+            ..SessionFeatures::default()
+        },
+    )
+    .await;
+    let (status, ans, trace) = env
+        .run(
+            "forms/login.html",
+            vec![
+                read_all(),
+                step(|v| {
+                    let f = |n: &str| r(&v.ref_of(n).unwrap_or_else(|| panic!("{n} in {}", v.text())));
+                    calls(vec![
+                        ("form_input", json!({ "target": f("textbox \"Tên đăng nhập\""), "value": "demo" })),
+                        ("form_input", json!({ "target": f("textbox \"Mật khẩu\""), "value": "{{secret:club}}" })),
+                        ("left_click", json!({ "target": f("button \"Đăng nhập\"") })),
+                        ("get_page_text", json!({})),
+                        ("read_page", json!({ "filter": "all" })),
+                        ("type", json!({ "text": "{{secret:club}}" })),
+                    ])
+                }),
+                step(|v| answer(&format!("Done: {}", v.text().contains("Xin chào, demo!")))),
+            ],
+        )
+        .await;
+    assert_eq!(status, TaskStatus::Succeeded);
+    assert_eq!(ans.as_deref(), Some("Done: true"), "the secret signed in");
+
+    let files = files_under(&trace);
+    assert!(files.iter().any(|(p, _)| p.ends_with("transcript.json")));
+    assert!(files.iter().any(|(p, _)| p.ends_with("events.jsonl")));
+    let logs = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(!logs.is_empty(), "the logs were captured");
+    let mut found = Vec::new();
+    for (path, text) in files
+        .iter()
+        .map(|(p, t)| (p.display().to_string(), t))
+        .chain([("logs".to_owned(), &logs)])
+    {
+        for (i, line) in text.lines().enumerate() {
+            if line.contains(SECRET) {
+                found.push(format!(
+                    "{path}:{}: {}",
+                    i + 1,
+                    line.chars().take(300).collect::<String>()
+                ));
+            }
+        }
+    }
+    println!(
+        "scanned {} files and {} bytes of logs",
+        files.len(),
+        logs.len()
+    );
+    assert!(
+        found.is_empty(),
+        "the secret appears in:\n{}",
+        found.join("\n")
+    );
     env.finish().await;
 }

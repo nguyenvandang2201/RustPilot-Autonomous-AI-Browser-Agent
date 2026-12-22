@@ -301,6 +301,8 @@ async fn control_and_approvals_work_over_the_socket() {
             task_id: id,
             approval_id: approval.id.clone(),
             approve: false,
+            value: None,
+            note: Some("not this one".into()),
         },
     )
     .await;

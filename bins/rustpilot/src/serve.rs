@@ -9,7 +9,8 @@ use anyhow::{Context as _, bail};
 use clap::Args;
 use rp_browser::ChromeConfig;
 use rp_llm::LlmConfig;
-use rp_server::{ChromeSource, ConfigLlm, Server, ServerConfig};
+use rp_policy::{PolicyConfig, Vault};
+use rp_server::{AuthConfig, ChromeSource, ConfigLlm, POLICY_PROFILES, Server, ServerConfig};
 
 /// Where `trunk build` puts the web UI, relative to the repository.
 const DEFAULT_WEB_DIR: &str = "crates/rp-web/dist";
@@ -34,10 +35,29 @@ pub struct ServeArgs {
     /// Another origin allowed to make changes, such as `trunk serve` on http://127.0.0.1:8080.
     #[arg(long)]
     pub allow_origin: Vec<String>,
-    /// Listen on an address other machines can reach. The server has no login yet: anyone
-    /// who can reach it can drive your browser.
+    /// Listen on an address other machines can reach. Use it with HTTPS (`--tls-cert`) or
+    /// behind a reverse proxy that terminates TLS (`--trust-proxy`).
     #[arg(long)]
     pub allow_remote: bool,
+    /// No login: every request acts as an admin. Only on 127.0.0.1, for development.
+    #[arg(long)]
+    pub no_auth: bool,
+    /// PEM certificate chain: serve HTTPS (with `--tls-key`).
+    #[arg(long, requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key of `--tls-cert`.
+    #[arg(long, requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+    /// Behind a reverse proxy: take client addresses from X-Forwarded-For and mark the
+    /// session cookie Secure (the proxy serves HTTPS).
+    #[arg(long)]
+    pub trust_proxy: bool,
+    /// Policy profile of tasks that name none (default, strict, research, trusted-site).
+    #[arg(long, default_value = "default")]
+    pub policy: String,
+    /// Secrets vault the agent may type from (passphrase in RP_VAULT_PASSPHRASE).
+    #[arg(long)]
+    pub vault: Option<PathBuf>,
     /// LLM configuration file (default: the built-in config/llm.toml).
     #[arg(long)]
     pub llm_config: Option<PathBuf>,
@@ -53,20 +73,37 @@ pub struct ServeArgs {
 }
 
 pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
+    let tls = args.tls_cert.is_some();
     if !args.bind.ip().is_loopback() {
-        if !args.allow_remote {
+        if args.no_auth {
             bail!(
-                "refusing to listen on {}: the server has no login yet, so anyone who can reach \
-                 it could drive your browser. Use 127.0.0.1, or pass --allow-remote on a network \
-                 you trust.",
+                "refusing to listen on {} without login: --no-auth is only for 127.0.0.1",
                 args.bind
             );
         }
-        eprintln!(
-            "warning: listening on {} without a login; anyone who can reach it can drive the browser",
-            args.bind
+        if !args.allow_remote {
+            bail!(
+                "refusing to listen on {}: pass --allow-remote to accept connections from other \
+                 machines (with --tls-cert/--tls-key, or behind a TLS proxy with --trust-proxy)",
+                args.bind
+            );
+        }
+        if !tls && !args.trust_proxy {
+            eprintln!(
+                "warning: listening on {} over plain HTTP; passwords and session cookies can be \
+                 read on the network. Use --tls-cert/--tls-key or a reverse proxy with HTTPS.",
+                args.bind
+            );
+        }
+    }
+    if !POLICY_PROFILES.contains(&args.policy.as_str()) {
+        bail!(
+            "unknown policy profile `{}` ({})",
+            args.policy,
+            POLICY_PROFILES.join(", ")
         );
     }
+    let policy = PolicyConfig::load(&args.policy)?;
     let llm_config = LlmConfig::load(args.llm_config.as_deref())?;
     llm_config
         .profile(None)
@@ -86,9 +123,42 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
     config.max_parallel = usize::from(args.max_parallel);
     config.approval_timeout = Duration::from_secs(args.approval_timeout);
     config.allowed_origins = args.allow_origin.clone();
+    config.auth = if args.no_auth {
+        eprintln!("warning: --no-auth: every request acts as an admin");
+        AuthConfig::disabled()
+    } else {
+        AuthConfig {
+            secure_cookie: tls || args.trust_proxy,
+            ..AuthConfig::default()
+        }
+    };
+    config.trust_proxy = args.trust_proxy;
+    // The chosen profile first: it is the default of tasks that name none.
+    config.policy_profiles = std::iter::once(args.policy.clone())
+        .chain(
+            POLICY_PROFILES
+                .iter()
+                .filter(|p| **p != args.policy)
+                .map(|p| (*p).to_owned()),
+        )
+        .collect();
+    if let Some(path) = &args.vault {
+        let vault = Vault::open(path, &crate::admin::vault_passphrase()?)
+            .with_context(|| format!("opening the vault {}", path.display()))?;
+        eprintln!("secrets vault: {} secret(s)", vault.list().len());
+        config.secrets = Some(Arc::new(vault));
+    }
+    let tls_config = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => {
+            Some(rp_server::tls::load_config(cert, key).map_err(anyhow::Error::msg)?)
+        }
+        _ => None,
+    };
+    // One Chrome serves every task: its egress proxy is the default profile's.
     let chrome = ChromeConfig {
         headful: args.headful,
         no_sandbox: args.no_sandbox,
+        extra_args: rp_policy::egress::chrome_args(&policy.network),
         ..ChromeConfig::default()
     };
     let server = Server::start(
@@ -110,14 +180,24 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
         .await
         .with_context(|| format!("listening on {}", args.bind))?;
     let addr = listener.local_addr()?;
+    let scheme = if tls { "https" } else { "http" };
     eprintln!(
-        "RustPilot is ready on http://{addr} (API docs: http://{addr}/api/docs). Ctrl-C stops it."
+        "RustPilot is ready on {scheme}://{addr} (API docs: {scheme}://{addr}/api/docs). Ctrl-C stops it."
     );
-    server
-        .serve(listener, async {
-            let _ = tokio::signal::ctrl_c().await;
-            eprintln!("stopping: cancelling running tasks…");
-        })
-        .await?;
+    if !args.no_auth && server.store().count_users().await? == 0 {
+        eprintln!(
+            "note: nobody can sign in yet. Create an account with \
+             `rustpilot user add <name> --role admin --data-dir {}`.",
+            args.data_dir.display()
+        );
+    }
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("stopping: cancelling running tasks…");
+    };
+    match tls_config {
+        Some(t) => server.serve_tls(listener, t, stop).await?,
+        None => server.serve(listener, stop).await?,
+    }
     Ok(true)
 }

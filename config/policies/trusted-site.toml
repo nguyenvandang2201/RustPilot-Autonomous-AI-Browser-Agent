@@ -1,0 +1,63 @@
+# RustPilot trusted-site policy: for a site you own or trust (an internal tool, your own
+# shop admin). On the domains in `trust.domains`, medium-risk approvals (sending a message,
+# a form sent elsewhere, a checkout button) are granted without asking; high-risk ones
+# (payments, deletions, credentials, cards, suspicious content) still ask.
+#
+# Copy this file, list your domains in `trust.domains` (and `network.allow_domains` to keep
+# the agent on them), and pass it with `--policy path/to/file.toml`.
+
+[profile]
+name = "trusted-site"
+description = "Skips medium-risk approvals on the trusted domains; high risks still ask."
+default_action = "allow"
+
+[network]
+allowed_schemes = ["http", "https"]
+block_private_ranges = true
+allow_domains = []
+check_requests = true
+check_dns = true
+
+[budget]
+max_steps = 60
+max_duration_secs = 1800
+max_cost_usd = 3.0
+
+[risk]
+approval_at = "medium"
+
+[trust]
+domains = []
+auto_approve_max = "medium"
+
+[approval]
+timeout_secs = 300
+on_timeout = "reject"
+
+[[rules]]
+name = "payment"
+action = "require_approval"
+risk = "high"
+when.element_text_any = [
+    "thanh toán", "đặt hàng", "mua ngay", "chuyển khoản", "chuyển tiền", "pay", "buy",
+    "place order", "checkout", "transfer",
+]
+
+[[rules]]
+name = "destructive"
+action = "require_approval"
+risk = "high"
+when.element_text_any = ["xoá", "xóa", "delete", "remove account", "deactivate", "huỷ đơn", "hủy đơn"]
+
+[[rules]]
+name = "send_message"
+action = "require_approval"
+risk = "medium"
+when.element_text_any = ["gửi", "send", "post", "publish", "submit", "đăng bài", "bình luận", "comment"]
+
+[[rules]]
+name = "credentials"
+action = "require_approval"
+risk = "high"
+when.input_types_any = ["password"]
+when.autocomplete_any = ["cc-number", "cc-csc", "cc-exp", "one-time-code", "current-password", "new-password"]

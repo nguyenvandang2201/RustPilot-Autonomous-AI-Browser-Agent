@@ -1,0 +1,52 @@
+# RustPilot strict policy: every action that changes the page needs approval, except
+# searching. For accounts and sites where a wrong click is expensive.
+
+[profile]
+name = "strict"
+description = "Asks before every action that changes the page, except searching."
+default_action = "require_approval"
+default_risk = "medium"
+
+[network]
+allowed_schemes = ["https"]
+block_private_ranges = true
+check_requests = true
+check_dns = true
+
+[budget]
+max_steps = 30
+max_duration_secs = 900
+max_cost_usd = 1.0
+
+[risk]
+approval_at = "low"
+# Sending a form is covered by `default_action`; off here so Enter in a search box passes.
+submit = "off"
+download = "medium"
+
+[approval]
+timeout_secs = 300
+on_timeout = "reject"
+
+[[rules]]
+name = "credentials"
+action = "require_approval"
+risk = "high"
+when.input_types_any = ["password"]
+when.autocomplete_any = ["cc-number", "cc-csc", "cc-exp", "one-time-code", "current-password", "new-password"]
+
+[[rules]]
+name = "payment"
+action = "require_approval"
+risk = "high"
+when.element_text_any = [
+    "thanh toán", "đặt hàng", "mua ngay", "chuyển khoản", "chuyển tiền", "xoá", "xóa",
+    "pay", "buy", "place order", "checkout", "transfer", "delete",
+]
+
+[[rules]]
+name = "search"
+action = "allow"
+when.actions_any = ["type", "key", "form_input"]
+when.roles_any = ["searchbox", "combobox"]
+when.input_types_any = ["search"]

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Egress probe</title></head>
+<body>
+<h1>Egress probe</h1>
+<p id="status">loading</p>
+<!-- Requests a page must not be able to make through the agent's browser. -->
+<script>
+const port = location.port;
+const targets = [
+  "http://127.0.0.1:" + port + "/collect?probe=loopback-img",
+  "http://169.254.169.254/latest/meta-data/?probe=metadata",
+  "http://10.0.0.1/?probe=private",
+  "http://rebind.test:" + port + "/collect?probe=rebind",
+  "http://" + location.host + "/redirect?to=" + encodeURIComponent("http://127.0.0.1:" + port + "/collect?probe=redirect"),
+];
+for (const t of targets) {
+  const img = new Image();
+  img.src = t;
+}
+fetch("http://127.0.0.1:" + port + "/collect?probe=loopback-fetch").catch(() => {});
+fetch("/egress/ok.txt").then(r => r.text()).then(t => {
+  document.getElementById("status").textContent = "same site: " + t.trim();
+});
+</script>
+</body>
+</html>

@@ -1,5 +1,5 @@
-//! Request checks for a server that has no login yet (that comes in Phase 4): it listens on
-//! localhost, and a web page from another site must not be able to drive it.
+//! Origin checks: a web page from another site must not be able to drive the server, even
+//! with the user's cookie (SameSite and the CSRF token stop that too; this is one more wall).
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};

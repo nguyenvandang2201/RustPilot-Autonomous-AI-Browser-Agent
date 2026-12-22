@@ -23,7 +23,7 @@ pub enum StoreError {
     NoTask(TaskId),
 }
 
-type Result<T> = std::result::Result<T, StoreError>;
+pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 
 /// A stored file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,15 +41,17 @@ pub struct Artifact {
 /// Tasks, their event logs, steps and artifacts.
 #[derive(Debug, Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
     artifacts: PathBuf,
+    /// The id and hash of the last audit row, once read: appends chain to it.
+    pub(crate) audit_lock: std::sync::Arc<tokio::sync::Mutex<Option<(i64, String)>>>,
 }
 
-fn i64_of(v: u64) -> i64 {
+pub(crate) fn i64_of(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
-fn u64_of(v: i64) -> u64 {
+pub(crate) fn u64_of(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
@@ -69,6 +71,8 @@ fn kind_of(e: &TaskEvent) -> &'static str {
         TaskEvent::Paused { .. } => "paused",
         TaskEvent::Resumed { .. } => "resumed",
         TaskEvent::Evaluation { .. } => "evaluation",
+        TaskEvent::InjectionSuspected { .. } => "injection_suspected",
+        TaskEvent::Takeover { .. } => "takeover",
         TaskEvent::TaskFinished { .. } => "task_finished",
     }
 }
@@ -130,7 +134,11 @@ impl Store {
     async fn init(pool: SqlitePool, artifacts: PathBuf) -> Result<Self> {
         sqlx::migrate!("./migrations").run(&pool).await?;
         std::fs::create_dir_all(&artifacts)?;
-        Ok(Self { pool, artifacts })
+        Ok(Self {
+            pool,
+            artifacts,
+            audit_lock: std::sync::Arc::default(),
+        })
     }
 
     pub async fn close(&self) {
@@ -254,6 +262,20 @@ impl Store {
             None
         };
         Ok(TaskList { tasks, next_cursor })
+    }
+
+    /// Moves a task that is running between `running`, `awaiting_approval` and `paused`;
+    /// a task in another state is left alone.
+    pub async fn set_live_state(&self, id: TaskId, state: TaskState) -> Result<()> {
+        sqlx::query(
+            "UPDATE tasks SET state = ? WHERE id = ? \
+             AND state IN ('running', 'awaiting_approval', 'paused')",
+        )
+        .bind(state.as_str())
+        .bind(id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn count_by_state(&self) -> Result<BTreeMap<String, u64>> {
@@ -622,6 +644,8 @@ fn step_of(e: &TaskEvent) -> Option<u32> {
         | TaskEvent::Observation { step, .. }
         | TaskEvent::LlmUsage { step, .. }
         | TaskEvent::SystemHint { step, .. }
+        | TaskEvent::InjectionSuspected { step, .. }
+        | TaskEvent::Takeover { step, .. }
         | TaskEvent::PlanUpdated { step, .. } => Some(*step),
         _ => None,
     }

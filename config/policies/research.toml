@@ -1,0 +1,66 @@
+# RustPilot research policy: reading, searching and following links. Research never needs
+# to pay, delete, post or log in, so those actions are refused instead of asked.
+
+[profile]
+name = "research"
+description = "Read-only research: refuses payments, deletions, messages, uploads and credentials."
+default_action = "allow"
+
+[network]
+allowed_schemes = ["http", "https"]
+block_private_ranges = true
+check_requests = true
+check_dns = true
+
+[budget]
+max_steps = 60
+max_duration_secs = 1800
+max_cost_usd = 3.0
+
+[risk]
+approval_at = "medium"
+submit_other_site = "high"
+download = "low"
+
+[approval]
+timeout_secs = 300
+on_timeout = "reject"
+
+[[rules]]
+name = "no-payment"
+action = "deny"
+when.element_text_any = [
+    "thanh toán", "đặt hàng", "đặt mua", "mua ngay", "mua hàng", "chuyển khoản", "chuyển tiền",
+    "nạp tiền", "pay", "pay now", "buy", "buy now", "place order", "checkout", "purchase",
+    "transfer", "donate",
+]
+
+[[rules]]
+name = "no-destructive"
+action = "deny"
+when.element_text_any = [
+    "xoá", "xóa", "huỷ đơn", "hủy đơn", "đóng tài khoản", "delete", "remove account",
+    "cancel order", "cancel subscription", "deactivate",
+]
+
+[[rules]]
+name = "no-messages"
+action = "deny"
+when.element_text_any = [
+    "gửi", "đăng bài", "đăng tin", "bình luận", "chia sẻ", "send", "post", "publish",
+    "reply", "comment", "share", "tweet",
+]
+
+[[rules]]
+name = "no-credentials"
+action = "deny"
+when.input_types_any = ["password"]
+when.autocomplete_any = ["cc-number", "cc-csc", "cc-exp", "one-time-code", "current-password", "new-password"]
+when.signals_any = ["credentials", "card", "upload", "secret_to_other_site"]
+
+[[rules]]
+name = "account_change"
+action = "deny"
+when.element_text_any = [
+    "đổi mật khẩu", "đổi email", "change password", "change email", "grant access", "authorize",
+]

@@ -1,0 +1,51 @@
+# Fuzz targets for the policy engine's parsers and text checks (Phase 4). Not part of the
+# main workspace: cargo-fuzz needs a nightly toolchain.
+#
+#   cargo +nightly fuzz run url_policy      (from this directory; see README.md)
+
+[package]
+name = "rp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rp-core = { path = "../crates/rp-core" }
+rp-policy = { path = "../crates/rp-policy" }
+serde_json = "1"
+
+# Its own workspace, so the main one's toolchain and lints do not apply.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "url_policy"
+path = "fuzz_targets/url_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page_text"
+path = "fuzz_targets/page_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_toml"
+path = "fuzz_targets/policy_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "action"
+path = "fuzz_targets/action.rs"
+test = false
+doc = false
+bench = false

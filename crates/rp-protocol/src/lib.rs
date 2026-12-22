@@ -8,12 +8,22 @@ mod steps;
 mod ws;
 
 pub use api::{
-    ActionView, ApprovalDecision, CreateTask, EventPage, Health, PendingApproval, StepView,
-    TaskDetail, TaskList, TaskState, TaskSummary,
+    ActionView, ApprovalDecision, AuditEntry, AuditPage, CreateTask, CreateToken, EventPage,
+    Health, InboxItem, Login, Me, PendingApproval, Role, StepView, TaskDetail, TaskList, TaskState,
+    TaskSummary, TokenInfo,
 };
-pub use rp_core::{EventEnvelope, FailureKind, RiskLevel, TaskEvent, TaskId, TaskSpec, TaskStatus};
+pub use rp_core::{
+    EventEnvelope, FailureKind, PointerButton, RiskLevel, TaskEvent, TaskId, TaskSpec, TaskStatus,
+    UserInput,
+};
 pub use steps::apply_event;
 pub use ws::{ClientMsg, ControlAction, Highlight, ServerMsg, decode_frame, encode_frame};
 
 /// Prefix of every REST route.
 pub const API_PREFIX: &str = "/api/v1";
+
+/// The session cookie.
+pub const SESSION_COOKIE: &str = "rp_session";
+
+/// The header that carries the CSRF token with changes made with the session cookie.
+pub const CSRF_HEADER: &str = "x-csrf-token";

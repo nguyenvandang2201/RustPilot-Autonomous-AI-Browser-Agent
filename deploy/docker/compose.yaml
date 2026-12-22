@@ -1,0 +1,41 @@
+# docker compose -f deploy/docker/compose.yaml up --build
+#
+# Chrome keeps its sandbox: no --no-sandbox, no extra capabilities. Its namespace sandbox
+# needs unprivileged user namespaces, which Docker's default seccomp profile refuses, so
+# this file uses chrome-seccomp.json instead (see README.md).
+name: rustpilot
+
+services:
+  rustpilot:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: rustpilot:local
+    # Only this machine can reach it; use a reverse proxy with HTTPS for anything else.
+    ports:
+      - "127.0.0.1:7878:7878"
+    environment:
+      # Passed through from the host when set; never written into this file.
+      - ANTHROPIC_API_KEY
+      - RP_VAULT_PASSPHRASE
+    volumes:
+      - rustpilot-data:/data
+      # Or a profile from `ant auth login` on the host instead of ANTHROPIC_API_KEY:
+      # - ~/.config/anthropic:/home/rustpilot/.config/anthropic:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+      - /home/rustpilot:size=256m,uid=10001,gid=10001,mode=0700
+    # Chrome uses /dev/shm for its renderers; Docker's 64 MB makes tabs crash.
+    shm_size: "1gb"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./chrome-seccomp.json
+    pids_limit: 1024
+    mem_limit: 4g
+    restart: unless-stopped
+
+volumes:
+  rustpilot-data:

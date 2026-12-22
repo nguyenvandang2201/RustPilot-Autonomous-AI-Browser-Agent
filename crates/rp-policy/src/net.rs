@@ -87,8 +87,53 @@ pub fn domain_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// Second-level labels under which registrations are made one level deeper
+/// (`shop.com.vn` is a site, not `com.vn`). A short list instead of the public suffix list:
+/// enough to tell "same site" from "another site" for the risk signals.
+const SECOND_LEVEL: [&str; 14] = [
+    "com", "net", "org", "edu", "gov", "co", "ac", "info", "biz", "name", "pro", "int", "mil",
+    "health",
+];
+
+/// The registrable domain of a host (`www.shop.com.vn` → `shop.com.vn`); IP literals and
+/// single labels are their own site.
+#[must_use]
+pub fn site_of(host: &str) -> String {
+    let host = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.parse::<IpAddr>().is_ok() {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    if n <= 2 {
+        return host;
+    }
+    let take = if labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) {
+        3
+    } else {
+        2
+    };
+    labels[n - take..].join(".")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sites_are_registrable_domains() {
+        assert_eq!(site_of("www.shop.com.vn"), "shop.com.vn");
+        assert_eq!(site_of("a.b.example.com"), "example.com");
+        assert_eq!(site_of("bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("news.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("localhost"), "localhost");
+        assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
+        assert_eq!(site_of("[::1]"), "::1");
+        assert_eq!(site_of("EXAMPLE.org."), "example.org");
+    }
+
     use super::*;
 
     #[test]

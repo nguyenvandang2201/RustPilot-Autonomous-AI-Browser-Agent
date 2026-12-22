@@ -66,11 +66,37 @@ pub fn apply_event(steps: &mut Vec<StepView>, env: &EventEnvelope) -> Option<u32
             step,
             call_id,
             approved,
+            edited,
+            note,
         } => {
             let s = step_mut(steps, *step, ts);
             if let Some(a) = action_mut(s, call_id) {
                 a.approved = Some(*approved);
             }
+            if *edited {
+                s.notes
+                    .push("The user changed the value before approving.".into());
+            }
+            if let Some(n) = note {
+                s.notes.push(format!("Note from the user: {n}"));
+            }
+            Some(*step)
+        }
+        TaskEvent::InjectionSuspected { step, url, reason } => {
+            step_mut(steps, *step, ts)
+                .notes
+                .push(format!("Possible prompt injection on {url}: {reason}"));
+            Some(*step)
+        }
+        TaskEvent::Takeover { step, active } => {
+            step_mut(steps, *step, ts).notes.push(
+                if *active {
+                    "The user took over the browser."
+                } else {
+                    "The user handed the browser back."
+                }
+                .into(),
+            );
             Some(*step)
         }
         TaskEvent::ActionExecuted {
@@ -182,6 +208,8 @@ mod tests {
                 step: 1,
                 call_id: "c1".into(),
                 approved: true,
+                edited: false,
+                note: None,
             },
             TaskEvent::ActionExecuted {
                 step: 1,

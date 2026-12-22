@@ -62,7 +62,8 @@ fn send_now(ws: &WebSocket, msg: &ClientMsg) {
     }
 }
 
-fn send(msg: &ClientMsg) {
+/// Sends a message if the socket is open (control, takeover, input).
+pub fn send(msg: &ClientMsg) {
     let ws = with(|s| if s.open { s.ws.clone() } else { None });
     if let Some(ws) = ws {
         send_now(&ws, msg);
@@ -212,6 +213,7 @@ fn received(ev: MessageEvent) {
         }
         ServerMsg::Error { message } => log(&format!("server: {message}")),
         ServerMsg::Replayed { task_id, .. }
+        | ServerMsg::Takeover { task_id, .. }
         | ServerMsg::Approval { task_id, .. }
         | ServerMsg::ApprovalClosed { task_id, .. }
         | ServerMsg::Highlight { task_id, .. } => {

@@ -1,18 +1,25 @@
-//! Deterministic safety policy (Phase 1 subset).
+//! Deterministic safety policy (IMPLEMENTATION_PLAN.md section 4.9).
 //!
-//! - URL checks: only `http`/`https`, no loopback, private, link-local or other non-public
-//!   addresses, domain deny/allow lists. Checked before a navigation and again on the final URL.
-//! - Action rules: actions on elements whose accessible name contains a sensitive phrase
-//!   (payment, deletion, sending), or that touch password and card fields, need approval.
-//! - Redaction of credentials in logs and traces.
+//! - [`rules`]: the rule engine. Network checks, then `deny` rules, then `require_approval`
+//!   rules and built-in risk signals, then `allow` rules, then the profile's default.
+//! - [`risk`]: built-in signals from the kind of action, the element's form and the data.
+//! - [`egress`]: browser flags for the egress proxy.
+//! - [`secrets`]: the encrypted vault behind `{{secret:name}}` placeholders.
+//! - [`injection`]: heuristics for instructions hidden in page content.
+//! - [`redact`]: masking of credentials in logs and traces.
 //!
-//! Phase 4 extends this into the full rule engine (IMPLEMENTATION_PLAN.md section 4.9).
+//! Profiles live in `config/policies/` (`default`, `strict`, `research`, `trusted-site`).
 
 pub mod config;
+pub mod egress;
+pub mod injection;
 pub mod net;
 pub mod redact;
+pub mod risk;
 pub mod rules;
+pub mod secrets;
 
 pub use config::{ConfigError, PolicyConfig};
 pub use redact::redact;
 pub use rules::RulePolicy;
+pub use secrets::{SecretInfo, Vault, VaultError};

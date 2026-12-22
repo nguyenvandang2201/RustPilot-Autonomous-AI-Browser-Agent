@@ -1,38 +1,82 @@
 //! JavaScript run in the page by the executor. Nothing here is exposed to the model.
 
-/// Called on an element: facts the policy needs (name, tag, input type, autocomplete).
-pub const DESCRIBE: &str = r#"function() {
+/// The shared part of [`DESCRIBE`] and [`ACTIVE_ELEMENT`]: what the policy needs to know
+/// about an element (name, field type, the form it sends and where, the link target).
+macro_rules! element_info {
+    () => {
+        r#"
+const info = (e, focused) => {
+  const tag = e.tagName.toLowerCase();
+  const type = (e.getAttribute('type') || '').toLowerCase();
+  const aria = e.getAttribute('aria-label') || '';
+  const label = (e.labels && e.labels.length) ? e.labels[0].innerText : '';
+  let name;
+  if (focused) {
+    const text = (tag === 'input' || tag === 'textarea') ? '' : (e.innerText || '').trim();
+    name = aria || label || text || e.getAttribute('placeholder') || '';
+  } else {
+    const text = (e.innerText || (tag === 'input' && ['submit', 'button', 'image', 'reset'].includes(type) ? e.value : '') || e.getAttribute('title') || e.getAttribute('alt') || '').trim();
+    name = aria || text || label;
+  }
+  const form = e.form || (e.closest && e.closest('form'));
+  let f = null;
+  if (form) {
+    const fields = [...form.elements];
+    const ac = x => (x.getAttribute('autocomplete') || '').toLowerCase();
+    const card = x => /(^|\s)cc-/.test(ac(x)) || /card.?num|cvv|cvc|csc|so.?the/i.test((x.name || '') + ' ' + (x.id || ''));
+    let action = null;
+    try { action = form.getAttribute('action') !== null ? new URL(form.getAttribute('action'), document.baseURI).href : document.location.href; } catch (err) { action = null; }
+    f = {
+      action,
+      method: (form.getAttribute('method') || 'get').toLowerCase(),
+      has_password: fields.some(x => x.type === 'password'),
+      has_card: fields.some(card),
+      has_file: fields.some(x => x.type === 'file'),
+    };
+  }
+  const submits = !!form && ((tag === 'button' && e.type === 'submit') || (tag === 'input' && (type === 'submit' || type === 'image')));
+  const a = e.closest ? e.closest('a[href]') : null;
+  const r = e.getBoundingClientRect();
+  return JSON.stringify({
+    box: [r.x, r.y, r.width, r.height],
+    tag,
+    input_type: e.getAttribute('type'),
+    autocomplete: e.getAttribute('autocomplete'),
+    role: e.getAttribute('role') || '',
+    name: name.replace(/\s+/g, ' ').slice(0, 200),
+    submits,
+    href: a ? a.href : null,
+    download: !!(a && a.hasAttribute('download')),
+    form: f,
+  });
+};
+"#
+    };
+}
+
+/// Called on a node: describes the element an action targets (see `ElementInfo`).
+pub const DESCRIBE: &str = concat!(
+    "function() {",
+    element_info!(),
+    r#"
   let e = this.nodeType === 1 ? this : this.parentElement;
   if (!e) return null;
   e = e.closest('button,a,[role=button],[role=link],[role=menuitem],[role=tab],input,select,textarea,summary,label') || e;
-  const aria = e.getAttribute('aria-label') || '';
-  const label = (e.labels && e.labels.length) ? e.labels[0].innerText : '';
-  const text = (e.innerText || (e.tagName === 'INPUT' && ['submit','button'].includes(e.type) ? e.value : '') || e.getAttribute('title') || e.getAttribute('alt') || '').trim();
-  return JSON.stringify({
-    tag: e.tagName.toLowerCase(),
-    input_type: e.getAttribute('type'),
-    autocomplete: e.getAttribute('autocomplete'),
-    role: e.getAttribute('role') || '',
-    name: (aria || text || label).replace(/\s+/g, ' ').slice(0, 200)
-  });
-}"#;
+  return info(e, false);
+}"#
+);
 
 /// The focused element (through open shadow roots), described like [`DESCRIBE`].
-pub const ACTIVE_ELEMENT: &str = r#"(() => {
+pub const ACTIVE_ELEMENT: &str = concat!(
+    "(() => {",
+    element_info!(),
+    r#"
   let e = document.activeElement;
   while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
   if (!e || e === document.body || e === document.documentElement) return null;
-  const aria = e.getAttribute('aria-label') || '';
-  const label = (e.labels && e.labels.length) ? e.labels[0].innerText : '';
-  const text = (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') ? '' : (e.innerText || '').trim();
-  return JSON.stringify({
-    tag: e.tagName.toLowerCase(),
-    input_type: e.getAttribute('type'),
-    autocomplete: e.getAttribute('autocomplete'),
-    role: e.getAttribute('role') || '',
-    name: (aria || label || text || e.getAttribute('placeholder') || '').replace(/\s+/g, ' ').slice(0, 200)
-  });
-})()"#;
+  return info(e, true);
+})()"#
+);
 
 /// Called on an element with the hit-test result: whether a click at that point reaches it.
 pub const CONTAINS: &str = r#"function(hit) {
@@ -85,7 +129,10 @@ pub const FORM_INPUT: &str = r#"function(v) {
   return 'ERR:the element <' + tag + '> is not a form field';
 }"#;
 
-/// Visible text of the page, main content first.
+/// Visible text of the page, main content first, as JSON `{text, hidden}`: `hidden` lists
+/// passages a reader of the page cannot see (transparent, tiny, clipped to a pixel or placed
+/// off the page), which the executor removes from `text` and checks for injected
+/// instructions.
 pub const PAGE_TEXT: &str = r#"(() => {
   // innerText does not enter shadow roots: pages with web components are walked by hand,
   // along the flat tree (shadow roots instead of hosts' children, slots' assigned nodes).
@@ -139,7 +186,28 @@ pub const PAGE_TEXT: &str = r#"(() => {
     }
   };
   frames(document, 0);
-  return text;
+  const hidden = [];
+  if (document.body) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, {
+      acceptNode: (e) => {
+        if (SKIP.has(e.tagName)) return NodeFilter.FILTER_REJECT;
+        const cs = getComputedStyle(e);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        const r = e.getBoundingClientRect();
+        const unseen = parseFloat(cs.opacity) === 0
+          || parseFloat(cs.fontSize) < 2
+          || ((r.width <= 1 || r.height <= 1) && cs.overflow !== 'visible')
+          || r.right + window.scrollX <= 0
+          || r.bottom + window.scrollY <= 0;
+        if (!unseen) return NodeFilter.FILTER_SKIP;
+        const t = (e.innerText || e.textContent || '').trim();
+        if (t.length >= 8 && hidden.length < 50) hidden.push(t.slice(0, 2000));
+        return NodeFilter.FILTER_REJECT;
+      }
+    });
+    while (walker.nextNode()) {}
+  }
+  return JSON.stringify({ text, hidden });
 })()"#;
 
 /// Resolves once the DOM had no mutations for `quiet` ms, or after `max` ms.

@@ -75,6 +75,25 @@ fn character(c: char) -> Key {
     }
 }
 
+/// The key for a `KeyboardEvent.key` value from the live view. Characters produce no text
+/// while Ctrl or Meta is held (shortcuts).
+pub fn key_for(key: &str, modifiers: i64) -> Key {
+    let mut chars = key.chars();
+    let mut k = match (chars.next(), chars.next()) {
+        (Some(c), None) => character(c),
+        _ => named(key).unwrap_or_else(|| Key {
+            key: key.to_owned(),
+            code: String::new(),
+            key_code: 0,
+            text: None,
+        }),
+    };
+    if modifiers & (CTRL | META) != 0 {
+        k.text = None;
+    }
+    k
+}
+
 fn modifier(name: &str) -> Option<i64> {
     match name.to_ascii_lowercase().as_str() {
         "ctrl" | "control" | "control_l" | "control_r" => Some(CTRL),

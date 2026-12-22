@@ -15,7 +15,9 @@ use rp_browser::{
     VisionMode,
 };
 use rp_core::outcome::HALT_TEXT;
-use rp_core::{ApprovalRequest, Approver, ContentBlock, StateChange, ToolCall, ToolOutcome};
+use rp_core::{
+    ApprovalAnswer, ApprovalRequest, Approver, ContentBlock, StateChange, ToolCall, ToolOutcome,
+};
 use rp_policy::{PolicyConfig, RulePolicy};
 use rp_testkit::{FixtureServer, fixtures_dir};
 use serde_json::{Value, json};
@@ -28,9 +30,9 @@ struct FixedApprover {
 
 #[async_trait]
 impl Approver for FixedApprover {
-    async fn approve(&self, request: &ApprovalRequest) -> bool {
+    async fn approve(&self, request: &ApprovalRequest) -> ApprovalAnswer {
         self.seen.lock().unwrap().push(request.clone());
-        self.answer
+        ApprovalAnswer::of(self.answer)
     }
 }
 

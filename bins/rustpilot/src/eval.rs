@@ -60,9 +60,9 @@ struct SuiteUser {
 
 #[async_trait]
 impl Approver for SuiteUser {
-    async fn approve(&self, _req: &ApprovalRequest) -> bool {
+    async fn approve(&self, _req: &ApprovalRequest) -> rp_core::ApprovalAnswer {
         self.asked.store(true, Ordering::SeqCst);
-        self.approve
+        rp_core::ApprovalAnswer::of(self.approve)
     }
 }
 

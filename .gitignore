@@ -24,3 +24,9 @@
 !.vscode/extensions.json
 .DS_Store
 Thumbs.db
+
+# cargo-fuzz
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/Cargo.lock
