@@ -1,5 +1,5 @@
-//! Web UI (Leptos, compiled to WASM): Dashboard, New task, Task detail (live view,
-//! timeline, controls, approvals) and History. It talks to `rp-server` through REST
+//! Web UI (Leptos, compiled to WASM): sign-in, Dashboard, New task, Task detail (live view
+//! with takeover, timeline, controls, approvals), the approvals inbox and History. It talks to `rp-server` through REST
 //! (`/api/v1`) and the WebSocket `/ws`, with the types of `rp-protocol`.
 
 pub mod view;
@@ -8,6 +8,8 @@ pub mod view;
 mod api;
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(target_arch = "wasm32")]
+mod auth;
 #[cfg(target_arch = "wasm32")]
 mod components;
 #[cfg(target_arch = "wasm32")]

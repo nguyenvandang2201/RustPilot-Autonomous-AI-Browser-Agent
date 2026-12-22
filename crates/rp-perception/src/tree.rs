@@ -228,6 +228,7 @@ impl PageTree {
                         tag: dom_node.map(|d| d.tag.clone()).unwrap_or_default(),
                         input_type: dom_node.and_then(|d| d.input_type.clone()),
                         autocomplete: dom_node.and_then(|d| d.autocomplete.clone()),
+                        ..ElementInfo::default()
                     },
                 });
             }

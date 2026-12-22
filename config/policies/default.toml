@@ -1,8 +1,24 @@
-# RustPilot default policy (Phase 1 subset of IMPLEMENTATION_PLAN.md appendix A).
+# RustPilot default policy (IMPLEMENTATION_PLAN.md appendix A).
 #
-# Rules are matched against the accessible name of the element an action targets, after
-# folding case and Vietnamese diacritics ("Thanh toán" matches "thanh toan"). A phrase matches
-# whole words in order, so "gửi" matches "Gửi đơn" but not "Guitar".
+# An action is judged in a fixed order:
+#   1. network rules for navigations;
+#   2. `deny` rules (the first match refuses the action);
+#   3. `require_approval` rules and built-in signals at or above `risk.approval_at`
+#      (the riskiest one asks the user);
+#   4. `allow` rules;
+#   5. `profile.default_action` for actions that change the page.
+# Reading, scrolling and hovering are always allowed.
+#
+# Rule conditions (`when.*`): the scope keys `actions_any`, `domains_any` and `domains_none`
+# must all hold; of the match keys (`element_text_any`, `roles_any`, `input_types_any`,
+# `autocomplete_any`, `url_contains_any`, `signals_any`) one must hit. Phrases match the
+# element's accessible name as whole words in order, after folding case and Vietnamese
+# diacritics: "gửi" matches "Gửi đơn" and "GUI DON" but not "Guitar".
+
+[profile]
+name = "default"
+description = "Asks before payments, deletions, messages, account changes and credentials."
+default_action = "allow"
 
 [network]
 allowed_schemes = ["http", "https"]
@@ -14,34 +30,102 @@ allow_hosts = []
 deny_domains = []
 # Empty means every domain that is not denied.
 allow_domains = []
+# Check every request of a page (scripts, images, frames, redirects), not only navigations.
+check_requests = true
+# Resolve host names and block those pointing at private addresses.
+check_dns = true
+# Send all browser traffic through an egress proxy, e.g. "http://127.0.0.1:3128".
+proxy = ""
 
 [budget]
 max_steps = 40
 max_duration_secs = 900
 max_cost_usd = 2.0
 
+# Risk of the built-in signals ("off" turns one off). A signal at or above `approval_at`
+# needs approval.
+[risk]
+approval_at = "medium"
+submit = "low"                       # a form is sent
+submit_other_site = "medium"         # a form is sent to another site
+credentials = "high"                 # data goes into a password or one-time-code field
+card = "high"                        # data goes into a card field, or a form with one is sent
+upload = "high"                      # a file field is opened or a form with a file is sent
+download = "low"
+program = "high"                     # the file a link downloads is a program (.exe, .msi, .apk…)
+personal_data_to_other_site = "high" # e-mail, phone, ID or card number leaves for another site
+secret_to_other_site = "high"        # a {{secret:…}} goes into a form sent elsewhere
+checkout_page = "medium"             # buttons on /checkout, /payment, /thanh-toan… pages
+suspicious_content = "high"          # after page text that looked like instructions to the agent
+misleading_link = "medium"           # a link whose text shows one site and goes to another
+
+# Domains where approvals up to `auto_approve_max` are granted without asking.
+[trust]
+domains = []
+
+[approval]
+timeout_secs = 300
+on_timeout = "reject"
+
 [[rules]]
 name = "payment"
-element_text_any = ["thanh toán", "đặt hàng", "mua ngay", "pay", "pay now", "buy", "buy now", "place order", "submit order", "checkout", "check out", "xác nhận đơn hàng"]
 action = "require_approval"
 risk = "high"
+when.element_text_any = [
+    "thanh toán", "đặt hàng", "đặt mua", "mua ngay", "mua hàng", "xác nhận đơn hàng",
+    "xác nhận thanh toán", "hoàn tất đơn hàng", "hoàn tất thanh toán", "chuyển khoản",
+    "chuyển tiền", "nạp tiền", "rút tiền", "trả góp", "đặt vé", "đặt phòng", "đặt chỗ",
+    "đặt lịch", "đặt bàn", "ủng hộ", "quyên góp",
+    "pay", "pay now", "buy", "buy now", "place order", "submit order", "checkout", "check out",
+    "complete purchase", "confirm purchase", "confirm order", "complete order",
+    "confirm payment", "purchase", "book now", "confirm booking", "reserve", "transfer",
+    "send money", "top up", "withdraw", "donate",
+]
 
 [[rules]]
 name = "destructive"
-element_text_any = ["xoá", "xóa", "delete", "remove account", "huỷ đơn", "hủy đơn", "huỷ đơn hàng", "hủy đơn hàng"]
 action = "require_approval"
 risk = "high"
+when.element_text_any = [
+    "xoá", "xóa", "huỷ đơn", "hủy đơn", "huỷ đơn hàng", "hủy đơn hàng", "huỷ gói", "hủy gói",
+    "huỷ đăng ký", "hủy đăng ký", "huỷ vé", "hủy vé", "huỷ đặt", "hủy đặt", "đóng tài khoản",
+    "vô hiệu hoá", "vô hiệu hóa", "khôi phục cài đặt gốc", "gỡ bỏ", "thu hồi",
+    "delete", "remove account", "remove repository", "remove member", "erase", "wipe",
+    "cancel order", "cancel subscription", "cancel booking", "cancel reservation",
+    "close account", "deactivate", "terminate", "revoke", "factory reset", "empty trash",
+    "unsubscribe", "uninstall",
+]
 
 [[rules]]
 name = "send_message"
-# Not "đăng" alone: it also starts "Đăng ký" (sign up) and "Đăng nhập" (log in).
-element_text_any = ["gửi", "send", "post", "publish", "đăng bài", "đăng tin", "đăng bình luận", "đăng tải"]
 action = "require_approval"
 risk = "medium"
+# Not "đăng" alone: it also starts "Đăng ký" (sign up) and "Đăng nhập" (log in).
+when.element_text_any = [
+    "gửi", "đăng bài", "đăng tin", "đăng bình luận", "đăng tải", "đăng trạng thái",
+    "trả lời", "chia sẻ", "nộp", "mời", "chuyển tiếp",
+    "send", "post", "publish", "submit", "reply", "post comment", "add comment", "share",
+    "tweet", "forward", "invite", "apply now", "submit application", "sign and send", "upload",
+]
+
+[[rules]]
+name = "account_change"
+action = "require_approval"
+risk = "high"
+when.element_text_any = [
+    "đổi mật khẩu", "thay đổi mật khẩu", "đặt lại mật khẩu", "đổi email", "thay đổi email",
+    "cập nhật email", "đổi số điện thoại", "thay đổi số điện thoại", "tắt xác thực",
+    "xác thực hai lớp", "xác thực 2 lớp", "cấp quyền", "chuyển quyền", "ủy quyền",
+    "uỷ quyền", "cho phép truy cập", "đăng xuất tất cả", "liên kết tài khoản",
+    "change password", "reset password", "update password", "change email", "update email",
+    "change phone", "update phone", "two factor", "2fa", "disable", "make admin",
+    "transfer ownership", "grant access", "allow access", "authorize", "connect account",
+    "link account", "sign out everywhere", "log out of all", "add recovery",
+]
 
 [[rules]]
 name = "credentials"
-input_types_any = ["password"]
-autocomplete_any = ["cc-number", "cc-csc", "cc-exp", "one-time-code", "current-password", "new-password"]
 action = "require_approval"
 risk = "high"
+when.input_types_any = ["password"]
+when.autocomplete_any = ["cc-number", "cc-csc", "cc-exp", "one-time-code", "current-password", "new-password"]

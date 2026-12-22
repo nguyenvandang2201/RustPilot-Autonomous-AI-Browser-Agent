@@ -1,12 +1,26 @@
 //! REST calls to `/api/v1`.
 
-use gloo_net::http::{Request, Response};
+use gloo_net::http::{Request, RequestBuilder, Response};
 use rp_core::TaskId;
 use rp_protocol::{
-    API_PREFIX, ApprovalDecision, ControlAction, CreateTask, TaskDetail, TaskList, TaskState,
-    TaskSummary,
+    API_PREFIX, ApprovalDecision, CSRF_HEADER, ControlAction, CreateTask, InboxItem, Login, Me,
+    TaskDetail, TaskList, TaskState, TaskSummary,
 };
 use serde::de::DeserializeOwned;
+
+use crate::auth;
+
+/// A request that changes something: it carries the session's CSRF token.
+fn change(builder: RequestBuilder) -> RequestBuilder {
+    match auth::csrf() {
+        Some(t) => builder.header(CSRF_HEADER, &t),
+        None => builder,
+    }
+}
+
+fn post(url: &str) -> RequestBuilder {
+    change(Request::post(url))
+}
 
 /// The server's `{ "error": … }`, or the status.
 async fn error_of(res: Response) -> String {
@@ -21,10 +35,81 @@ async fn error_of(res: Response) -> String {
 
 async fn read<T: DeserializeOwned>(res: Result<Response, gloo_net::Error>) -> Result<T, String> {
     let res = res.map_err(|e| format!("the server cannot be reached ({e})"))?;
+    if res.status() == 401 {
+        auth::signed_out();
+    }
     if !res.ok() {
         return Err(error_of(res).await);
     }
     res.json::<T>().await.map_err(|e| e.to_string())
+}
+
+/// For answers without a body.
+async fn done(res: Result<Response, gloo_net::Error>) -> Result<(), String> {
+    let res = res.map_err(|e| format!("the server cannot be reached ({e})"))?;
+    if res.status() == 401 {
+        auth::signed_out();
+    }
+    if res.ok() {
+        Ok(())
+    } else {
+        Err(error_of(res).await)
+    }
+}
+
+/// Who is signed in; `Ok(None)` when nobody is.
+pub async fn me() -> Result<Option<Me>, String> {
+    let res = Request::get(&format!("{API_PREFIX}/auth/me"))
+        .send()
+        .await
+        .map_err(|e| format!("the server cannot be reached ({e})"))?;
+    if res.status() == 401 {
+        return Ok(None);
+    }
+    if !res.ok() {
+        return Err(error_of(res).await);
+    }
+    res.json::<Me>().await.map(Some).map_err(|e| e.to_string())
+}
+
+pub async fn login(username: &str, password: &str) -> Result<Me, String> {
+    let res = Request::post(&format!("{API_PREFIX}/auth/login"))
+        .json(&Login {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        })
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| format!("the server cannot be reached ({e})"))?;
+    match res.status() {
+        401 => Err("Wrong name or password.".into()),
+        429 => Err("Too many attempts; wait a minute and try again.".into()),
+        _ if !res.ok() => Err(error_of(res).await),
+        _ => res.json::<Me>().await.map_err(|e| e.to_string()),
+    }
+}
+
+pub async fn logout() -> Result<(), String> {
+    done(post(&format!("{API_PREFIX}/auth/logout")).send().await).await
+}
+
+/// Every approval waiting, across tasks.
+pub async fn inbox() -> Result<Vec<InboxItem>, String> {
+    read(
+        Request::get(&format!("{API_PREFIX}/approvals"))
+            .send()
+            .await,
+    )
+    .await
+}
+
+/// The page as it was when the approval was asked.
+pub fn approval_screenshot_url(id: TaskId, approval: &str) -> String {
+    format!(
+        "{API_PREFIX}/tasks/{id}/approvals/{}/screenshot",
+        encode(approval)
+    )
 }
 
 fn encode(s: &str) -> String {
@@ -60,7 +145,7 @@ pub async fn get_task(id: TaskId) -> Result<TaskDetail, String> {
 }
 
 pub async fn create_task(req: &CreateTask) -> Result<TaskSummary, String> {
-    let req = Request::post(&format!("{API_PREFIX}/tasks"))
+    let req = post(&format!("{API_PREFIX}/tasks"))
         .json(req)
         .map_err(|e| e.to_string())?;
     read(req.send().await).await
@@ -73,7 +158,7 @@ pub async fn control(id: TaskId, action: ControlAction) -> Result<(), String> {
         ControlAction::Cancel => "cancel",
     };
     read::<TaskSummary>(
-        Request::post(&format!("{API_PREFIX}/tasks/{id}/{verb}"))
+        post(&format!("{API_PREFIX}/tasks/{id}/{verb}"))
             .send()
             .await,
     )
@@ -81,22 +166,14 @@ pub async fn control(id: TaskId, action: ControlAction) -> Result<(), String> {
     .map(|_| ())
 }
 
-pub async fn decide(id: TaskId, approval: &str, approve: bool) -> Result<(), String> {
-    let req = Request::post(&format!(
+pub async fn decide(id: TaskId, approval: &str, decision: &ApprovalDecision) -> Result<(), String> {
+    let req = post(&format!(
         "{API_PREFIX}/tasks/{id}/approvals/{}",
         encode(approval)
     ))
-    .json(&ApprovalDecision { approve })
+    .json(decision)
     .map_err(|e| e.to_string())?;
-    let res = req
-        .send()
-        .await
-        .map_err(|e| format!("the server cannot be reached ({e})"))?;
-    if res.ok() {
-        Ok(())
-    } else {
-        Err(error_of(res).await)
-    }
+    done(req.send().await).await
 }
 
 /// The address of a step's screenshot.

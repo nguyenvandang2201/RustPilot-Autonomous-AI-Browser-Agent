@@ -7,15 +7,18 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use rp_core::TaskId;
+use rp_core::{ApprovalAnswer, TaskId};
 use rp_protocol::{
-    ApprovalDecision, ControlAction, CreateTask, EventPage, Health, PendingApproval, StepView,
-    TaskDetail, TaskList, TaskState, TaskSummary,
+    ApprovalDecision, ControlAction, CreateTask, EventPage, Health, InboxItem, PendingApproval,
+    Role, StepView, TaskDetail, TaskList, TaskState, TaskSummary,
 };
+use rp_store::Principal;
 use serde::Deserialize;
 use utoipa::IntoParams;
 
 use crate::AppState;
+use crate::approvals::{Decision, Refused};
+use crate::auth::{Auth, audit, require};
 use crate::error::ApiError;
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -38,16 +41,22 @@ async fn summary(state: &AppState, id: TaskId) -> ApiResult<TaskSummary> {
     responses((status = 201, body = TaskSummary), (status = 400, description = "Invalid request")))]
 pub(crate) async fn create_task(
     State(state): State<AppState>,
+    Auth(p): Auth,
     Json(req): Json<CreateTask>,
 ) -> ApiResult<(StatusCode, Json<TaskSummary>)> {
+    require(&p, Role::Operator)?;
     let task = state.runner.submit(req).await?;
+    let id = task.id.to_string();
+    let prompt: String = task.prompt.chars().take(200).collect();
+    audit(&state, &p.actor(), "task.created", Some(&id), &prompt).await;
     Ok((StatusCode::CREATED, Json(task)))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct ListQuery {
-    /// Only tasks in this state (queued, running, paused, succeeded, failed, cancelled).
+    /// Only tasks in this state (queued, running, awaiting_approval, paused, succeeded,
+    /// failed, cancelled).
     status: Option<String>,
     /// Only tasks whose prompt contains this text.
     q: Option<String>,
@@ -62,6 +71,7 @@ pub(crate) struct ListQuery {
     responses((status = 200, body = TaskList), (status = 400, description = "Unknown state")))]
 pub(crate) async fn list_tasks(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<TaskList>> {
     let filter = match q.status.as_deref().filter(|s| !s.is_empty()) {
@@ -86,6 +96,7 @@ pub(crate) async fn list_tasks(
     responses((status = 200, body = TaskDetail), (status = 404)))]
 pub(crate) async fn get_task(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<TaskDetail>> {
     let id = task_id(&id)?;
@@ -105,6 +116,7 @@ pub(crate) async fn get_task(
     responses((status = 200, body = Vec<StepView>), (status = 404)))]
 pub(crate) async fn get_steps(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<StepView>>> {
     let id = task_id(&id)?;
@@ -127,6 +139,7 @@ pub(crate) struct EventsQuery {
     responses((status = 200, body = EventPage), (status = 404)))]
 pub(crate) async fn get_events(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Path(id): Path<String>,
     Query(q): Query<EventsQuery>,
 ) -> ApiResult<Json<EventPage>> {
@@ -151,9 +164,11 @@ pub(crate) async fn get_events(
 /// Applies a control action and returns the task as it is now.
 pub(crate) async fn control(
     state: &AppState,
+    p: &Principal,
     id: TaskId,
     action: ControlAction,
 ) -> ApiResult<TaskSummary> {
+    require(p, Role::Operator)?;
     let task = summary(state, id).await?;
     let Some(control) = state.runner.control(id) else {
         return Err(ApiError::Conflict(format!(
@@ -172,6 +187,12 @@ pub(crate) async fn control(
     if !ok {
         return Err(ApiError::Conflict("the task is being cancelled".into()));
     }
+    let what = match action {
+        ControlAction::Pause => "task.paused",
+        ControlAction::Resume => "task.resumed",
+        ControlAction::Cancel => "task.cancelled",
+    };
+    audit(state, &p.actor(), what, Some(&id.to_string()), "").await;
     Ok(task)
 }
 
@@ -181,9 +202,10 @@ pub(crate) async fn control(
     responses((status = 202, body = TaskSummary), (status = 404), (status = 409, description = "The task has finished")))]
 pub(crate) async fn pause(
     State(state): State<AppState>,
+    Auth(p): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<TaskSummary>)> {
-    let t = control(&state, task_id(&id)?, ControlAction::Pause).await?;
+    let t = control(&state, &p, task_id(&id)?, ControlAction::Pause).await?;
     Ok((StatusCode::ACCEPTED, Json(t)))
 }
 
@@ -193,9 +215,10 @@ pub(crate) async fn pause(
     responses((status = 202, body = TaskSummary), (status = 404), (status = 409, description = "The task has finished")))]
 pub(crate) async fn resume(
     State(state): State<AppState>,
+    Auth(p): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<TaskSummary>)> {
-    let t = control(&state, task_id(&id)?, ControlAction::Resume).await?;
+    let t = control(&state, &p, task_id(&id)?, ControlAction::Resume).await?;
     Ok((StatusCode::ACCEPTED, Json(t)))
 }
 
@@ -205,9 +228,10 @@ pub(crate) async fn resume(
     responses((status = 202, body = TaskSummary), (status = 404), (status = 409, description = "The task has finished")))]
 pub(crate) async fn cancel(
     State(state): State<AppState>,
+    Auth(p): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<TaskSummary>)> {
-    let t = control(&state, task_id(&id)?, ControlAction::Cancel).await?;
+    let t = control(&state, &p, task_id(&id)?, ControlAction::Cancel).await?;
     Ok((StatusCode::ACCEPTED, Json(t)))
 }
 
@@ -217,6 +241,7 @@ pub(crate) async fn cancel(
     responses((status = 200, body = Vec<PendingApproval>), (status = 404)))]
 pub(crate) async fn list_approvals(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<PendingApproval>>> {
     let id = task_id(&id)?;
@@ -224,22 +249,94 @@ pub(crate) async fn list_approvals(
     Ok(Json(state.approvals.list(id)))
 }
 
-/// Approve or refuse an action.
+/// Takes a user's decision on an approval (REST and WebSocket).
+pub(crate) fn decide_approval(
+    state: &AppState,
+    p: &Principal,
+    id: TaskId,
+    approval: &str,
+    d: ApprovalDecision,
+) -> ApiResult<()> {
+    require(p, Role::Operator)?;
+    let decision = Decision {
+        answer: ApprovalAnswer {
+            approved: d.approve,
+            value: d.value,
+            note: d.note,
+        },
+        actor: p.actor(),
+    };
+    match state.approvals.decide(id, approval, decision) {
+        Ok(()) => Ok(()),
+        Err(Refused::NoSuchApproval) => Err(ApiError::NotFound),
+        Err(Refused::Invalid(why)) => Err(ApiError::BadRequest(why)),
+    }
+}
+
+/// Approve or refuse an action, optionally with a changed value and a note for the agent.
 #[utoipa::path(post, path = "/api/v1/tasks/{id}/approvals/{approval_id}", tag = "control",
     params(("id" = String, Path, description = "Task id"), ("approval_id" = String, Path, description = "Approval id")),
     request_body = ApprovalDecision,
-    responses((status = 204), (status = 404, description = "No such pending approval")))]
+    responses((status = 204), (status = 400, description = "Invalid value or note"),
+        (status = 403, description = "Viewers cannot decide"),
+        (status = 404, description = "No such pending approval")))]
 pub(crate) async fn decide(
     State(state): State<AppState>,
+    Auth(p): Auth,
     Path((id, approval)): Path<(String, String)>,
     Json(d): Json<ApprovalDecision>,
 ) -> ApiResult<StatusCode> {
-    let id = task_id(&id)?;
-    if state.approvals.decide(id, &approval, d.approve) {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::NotFound)
+    decide_approval(&state, &p, task_id(&id)?, &approval, d)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every approval waiting, across tasks, oldest first.
+#[utoipa::path(get, path = "/api/v1/approvals", tag = "control",
+    responses((status = 200, body = Vec<InboxItem>)))]
+pub(crate) async fn inbox(
+    State(state): State<AppState>,
+    Auth(_viewer): Auth,
+) -> ApiResult<Json<Vec<InboxItem>>> {
+    let mut out = Vec::new();
+    for (task_id, approval) in state.approvals.inbox() {
+        let prompt = state
+            .store
+            .task(task_id)
+            .await?
+            .map(|(s, _, _)| s.prompt)
+            .unwrap_or_default();
+        out.push(InboxItem {
+            task_id,
+            prompt,
+            approval,
+        });
     }
+    Ok(Json(out))
+}
+
+/// The page as it was when the approval was asked, the element outlined in red.
+#[utoipa::path(get, path = "/api/v1/tasks/{id}/approvals/{approval_id}/screenshot", tag = "artifacts",
+    params(("id" = String, Path, description = "Task id"), ("approval_id" = String, Path, description = "Approval id")),
+    responses((status = 200, content_type = "image/jpeg", description = "JPEG"), (status = 404)))]
+pub(crate) async fn approval_screenshot(
+    State(state): State<AppState>,
+    Auth(_viewer): Auth,
+    Path((id, approval)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = task_id(&id)?;
+    let artifact = state
+        .approvals
+        .screenshot(id, &approval)
+        .ok_or(ApiError::NotFound)?;
+    let a = state
+        .store
+        .artifact(&artifact)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let bytes = tokio::fs::read(&a.path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
+    Ok(file_response(bytes, &a.mime))
 }
 
 fn file_response(bytes: Vec<u8>, mime: &str) -> Response {
@@ -274,6 +371,7 @@ fn file_response(bytes: Vec<u8>, mime: &str) -> Response {
     responses((status = 200, content_type = "image/jpeg", description = "JPEG"), (status = 404)))]
 pub(crate) async fn screenshot(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Path((id, step)): Path<(String, u32)>,
 ) -> ApiResult<Response> {
     let id = task_id(&id)?;
@@ -294,11 +392,21 @@ pub(crate) async fn screenshot(
     responses((status = 200, description = "How many screenshots were deleted"), (status = 404)))]
 pub(crate) async fn delete_screenshots(
     State(state): State<AppState>,
+    Auth(p): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    require(&p, Role::Operator)?;
     let id = task_id(&id)?;
     state.store.task(id).await?.ok_or(ApiError::NotFound)?;
     let deleted = state.store.delete_screenshots(Some(id), None).await?;
+    audit(
+        &state,
+        &p.actor(),
+        "screenshots.deleted",
+        Some(&id.to_string()),
+        &format!("{deleted} deleted"),
+    )
+    .await;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -308,6 +416,7 @@ pub(crate) async fn delete_screenshots(
     responses((status = 200, description = "The file"), (status = 404)))]
 pub(crate) async fn artifact(
     State(state): State<AppState>,
+    Auth(_viewer): Auth,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
@@ -335,7 +444,10 @@ pub(crate) async fn health(State(state): State<AppState>) -> Json<Health> {
 /// Prometheus metrics.
 #[utoipa::path(get, path = "/api/v1/metrics", tag = "operations",
     responses((status = 200, content_type = "text/plain", description = "Prometheus text format")))]
-pub(crate) async fn metrics(State(state): State<AppState>) -> ApiResult<Response> {
+pub(crate) async fn metrics(
+    State(state): State<AppState>,
+    Auth(_viewer): Auth,
+) -> ApiResult<Response> {
     let mut out = String::new();
     out.push_str("# HELP rustpilot_tasks Tasks by state.\n# TYPE rustpilot_tasks gauge\n");
     let counts = state.store.count_by_state().await?;

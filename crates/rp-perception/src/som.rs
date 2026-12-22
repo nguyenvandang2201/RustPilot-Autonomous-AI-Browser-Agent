@@ -157,6 +157,26 @@ pub fn draw_on_jpeg(
     encode(&img, quality)
 }
 
+/// Outlines one element (an action waiting for approval) in red on a JPEG screenshot whose
+/// pixels are CSS pixels of the viewport.
+pub fn highlight_on_jpeg(jpeg: &[u8], rect: Rect, quality: u8) -> Result<Vec<u8>, ImageError> {
+    let mut img = decode(jpeg)?;
+    let color = Rgb([230, 0, 40]);
+    let (x, y) = (rect.x.round() as i64, rect.y.round() as i64);
+    let (w, h) = (rect.width.round() as i64, rect.height.round() as i64);
+    for grow in 0..3 {
+        outline(
+            &mut img,
+            x - 2 - grow,
+            y - 2 - grow,
+            (w + 4 + 2 * grow).max(6),
+            (h + 4 + 2 * grow).max(6),
+            color,
+        );
+    }
+    encode(&img, quality)
+}
+
 /// A screenshot ready for the model.
 #[derive(Debug, Clone)]
 pub struct Screenshot {

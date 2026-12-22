@@ -48,6 +48,8 @@ impl Executor for FakeBrowser {
                     reason: reason.clone(),
                     risk: RiskLevel::High,
                     approved: *approved,
+                    note: None,
+                    edited: false,
                 });
                 if !approved {
                     report.outcomes.push(ToolOutcome::error(

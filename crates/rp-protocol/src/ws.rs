@@ -1,7 +1,7 @@
 //! WebSocket messages on `/ws`. Text frames carry JSON [`ClientMsg`] / [`ServerMsg`]; binary
 //! frames carry live-view pictures (see [`encode_frame`]).
 
-use rp_core::{EventEnvelope, TaskId};
+use rp_core::{EventEnvelope, TaskId, UserInput};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{PendingApproval, TaskSummary};
@@ -37,6 +37,20 @@ pub enum ClientMsg {
         task_id: TaskId,
         approval_id: String,
         approve: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Takes the browser over from the agent (`active: true`) or hands it back. Operators only.
+    Takeover {
+        task_id: TaskId,
+        active: bool,
+    },
+    /// Mouse and keyboard input for a task this client has taken over.
+    Input {
+        task_id: TaskId,
+        input: UserInput,
     },
 }
 
@@ -77,6 +91,12 @@ pub enum ServerMsg {
     Highlight {
         task_id: TaskId,
         highlight: Option<Highlight>,
+    },
+    /// Someone took the browser over (`by` is their name) or handed it back.
+    Takeover {
+        task_id: TaskId,
+        active: bool,
+        by: Option<String>,
     },
     /// The client fell behind and missed events: subscribe again from its last `seq`.
     Lagged {

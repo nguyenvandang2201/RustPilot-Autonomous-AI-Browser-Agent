@@ -2,7 +2,14 @@
 
 Agent điều khiển trình duyệt bằng AI, viết bằng Rust. Bạn mô tả việc cần làm bằng lời, RustPilot mở một cửa sổ Chrome riêng, tự đọc trang, bấm, gõ, rồi trả lời.
 
-Dự án đang ở Phase 3: dòng lệnh và giao diện web, một agent cho mỗi task, có lập kế hoạch, tự kiểm tra câu trả lời, phục hồi lỗi, nhìn ảnh chụp màn hình và ghi nhớ theo từng trang web. Lộ trình nằm trong [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
+Dự án đang ở Phase 4. RustPilot có dòng lệnh và giao diện web, chạy một agent cho mỗi task. Agent lập kế hoạch, tự kiểm tra câu trả lời, phục hồi lỗi, nhìn ảnh chụp màn hình và ghi nhớ theo từng trang web. Phase 4 bổ sung các lớp bảo vệ:
+
+- người duyệt các thao tác hệ trọng;
+- người dùng cầm lái trình duyệt khi cần;
+- kho secret;
+- chặn truy cập mạng nội bộ;
+- phòng thủ prompt injection;
+- đăng nhập, phân quyền và audit log. Lộ trình nằm trong [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 
 ## Cài đặt
 
@@ -45,6 +52,7 @@ Mã thoát: 0 khi hoàn thành, 2 khi agent không hoàn thành, 1 khi có lỗi
 rustup target add wasm32-unknown-unknown
 cargo install trunk --locked
 (cd crates/rp-web && trunk build --release)    # build UI một lần
+cargo run --release -p rustpilot -- user add admin --role admin   # tạo tài khoản đầu tiên (hỏi mật khẩu)
 cargo run --release -p rustpilot -- serve      # http://127.0.0.1:7878
 ```
 
@@ -54,12 +62,52 @@ Trên giao diện web bạn có thể:
 - xem trình duyệt của agent chạy trực tiếp, phần tử sắp được thao tác có khung đỏ;
 - đọc timeline từng bước;
 - tạm dừng, tiếp tục hoặc huỷ task;
-- cho phép hoặc từ chối hành động nhạy cảm;
+- duyệt hành động nhạy cảm trong hộp duyệt. Hộp duyệt có ảnh chụp khoanh phần tử, lý do, mức rủi ro và đồng hồ đếm ngược. Bạn có thể cho phép, từ chối, sửa giá trị sắp gõ và ghi chú cho agent. Trang **Approvals** gom mọi yêu cầu đang chờ của các task;
+- bấm **Take over** để tự điều khiển trình duyệt (chuột, bàn phím, dán chữ), ví dụ khi gặp CAPTCHA, đăng nhập hay 2FA. Agent tạm dừng và đọc lại trang sau khi bạn bấm **Hand back**;
 - xem lại task cũ cùng ảnh từng bước.
 
 Dữ liệu nằm trong `rustpilot-data/`, đổi bằng `--data-dir`. Mỗi lần chạy song song tối đa 2 task, đổi bằng `--max-parallel`. API REST có tài liệu tại `/api/docs`. Hướng dẫn phát triển UI ở [crates/rp-web/README.md](crates/rp-web/README.md).
 
-Server chưa có đăng nhập (sẽ có ở Phase 4), nên chỉ nghe ở `127.0.0.1`. Muốn nghe ở địa chỉ khác phải thêm `--allow-remote`. Khi đó ai kết nối được tới server cũng điều khiển được trình duyệt.
+### Tài khoản, quyền và token
+
+Ba vai trò:
+
+- `viewer`: chỉ xem;
+- `operator`: thêm quyền tạo task, duyệt, cầm lái;
+- `admin`: thêm quyền xem audit log và quản lý token của người khác.
+
+Đăng nhập trên web dùng cookie phiên (HttpOnly, SameSite=Strict, có token chống CSRF, hết hạn sau 12 giờ). Script gọi API bằng token: `Authorization: Bearer rpt_…`.
+
+```sh
+rustpilot user add an --role operator      # thêm tài khoản; user list | passwd | role | remove
+rustpilot token create an --name ci        # in token một lần duy nhất; token list | revoke <id>
+rustpilot audit verify                     # kiểm tra audit log chưa bị sửa
+rustpilot audit export > audit.csv         # hoặc tải /api/v1/audit.csv (admin)
+```
+
+Đăng nhập sai bị giới hạn 10 lần mỗi phút theo IP và theo tài khoản; API giới hạn 50 request/giây cho mỗi IP. `--no-auth` bỏ đăng nhập khi phát triển và chỉ dùng được trên `127.0.0.1`.
+
+Mặc định server chỉ nghe ở `127.0.0.1`. Muốn máy khác truy cập thì thêm `--allow-remote` cùng một trong hai cách:
+
+- HTTPS trực tiếp: `--tls-cert cert.pem --tls-key key.pem`;
+- reverse proxy lo phần HTTPS: `--trust-proxy`, để lấy IP từ `X-Forwarded-For` và đặt cookie `Secure`.
+
+### Secret
+
+Agent gõ mật khẩu mà không bao giờ thấy nó: model chỉ viết `{{secret:TÊN}}`, RustPilot thay giá trị lúc gõ. Mỗi secret chỉ gõ được trên những tên miền bạn gắn cho nó. Giá trị bị che trong mọi kết quả trả về model, trong transcript, event và log.
+
+```sh
+export RP_VAULT_PASSPHRASE=…                          # hoặc để lệnh hỏi
+rustpilot secret set github --domain github.com       # hỏi giá trị, không nhận qua tham số
+rustpilot secret list                                 # chỉ tên và tên miền
+rustpilot serve --vault rustpilot-data/secrets.vault  # run cũng có --vault
+```
+
+Kho được mã hoá bằng ChaCha20-Poly1305, khoá suy ra từ passphrase bằng Argon2id.
+
+### Chạy trong Docker
+
+Xem [deploy/docker/README.md](deploy/docker/README.md): image chạy bằng user thường, giữ sandbox của Chrome, filesystem chỉ đọc.
 
 ### Ghi nhớ theo trang web
 
@@ -83,10 +131,13 @@ cargo run -p rustpilot -- gc --task <mã task>       # xoá ảnh của một ta
 ## An toàn
 
 - Mỗi lần chạy dùng một profile Chrome tạm, không đụng tới cookie của bạn, và xoá khi xong.
-- Trước khi thanh toán, đặt hàng, xoá, gửi hoặc nhập mật khẩu, RustPilot dừng lại hỏi: trên terminal với `run`, trên giao diện web với `serve`. Không có ai trả lời (không có terminal, hoặc trên web quá 5 phút) thì coi như từ chối.
-- Địa chỉ nội bộ (`localhost`, `10.x`, `169.254.x`…) bị chặn.
+- Trước khi thanh toán, đặt hàng, xoá tài khoản, chuyển tiền, đổi email, gửi form sang trang khác, nhập mật khẩu hay số thẻ, hoặc tải chương trình về, RustPilot dừng lại hỏi: trên terminal với `run`, trên giao diện web với `serve`. Không có ai trả lời (không có terminal, hoặc trên web quá 5 phút) thì coi như từ chối. Mọi quyết định được ghi vào audit log.
+- Quy tắc nằm trong `config/policies/`. Có 4 profile: `default`, `strict`, `research`, `trusted-site`. Chọn bằng `--policy`.
+- Địa chỉ nội bộ (`localhost`, `10.x`, `169.254.x`…), `file:` và `javascript:` bị chặn. Việc kiểm tra áp dụng cho thao tác navigate và cho mọi request của trang (ảnh, script, `fetch`), kể cả sau redirect hoặc khi DNS của một tên miền trỏ về IP nội bộ.
+- Khi trang có chữ giống chỉ dẫn gửi cho agent ("ignore previous instructions", chữ ẩn, thẻ hệ thống giả…), RustPilot báo cho model rằng đó là dữ liệu không tin cậy, và bắt buộc phải duyệt thao tác tiếp theo. Chữ bị giấu khỏi người xem (trong suốt, cỡ 1 px, nằm ngoài màn hình) bị bỏ khỏi văn bản đưa cho model.
 - File tải về nằm trong thư mục cách ly của lần chạy, không bao giờ được mở. File chạy được (`.exe`, `.msi`, `.sh`…) bị chặn, file lớn hơn 100 MB bị huỷ và xoá.
 - Mỗi lần chạy lưu nhật ký vào `runs/<mã>/`: `events.jsonl`, `transcript.json` và ảnh từng bước. Mật khẩu và key được che, nhưng **ảnh chụp vẫn chứa nội dung trang**; thư mục này không được commit.
+- Log của thư viện CDP luôn bị giới hạn ở mức `info`, kể cả khi đặt `RUST_LOG=trace`, vì ở mức debug và trace nó ghi nguyên văn mọi lệnh gửi Chrome, gồm cả chữ đã gõ. `RP_LOG_CDP=1` bỏ giới hạn này để gỡ lỗi; chỉ dùng khi không có secret.
 
 ## Đo tỷ lệ thành công
 

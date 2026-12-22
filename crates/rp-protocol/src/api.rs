@@ -12,6 +12,8 @@ pub enum TaskState {
     /// Waiting for a free slot.
     Queued,
     Running,
+    /// Waiting for the user to approve or reject an action.
+    AwaitingApproval,
     /// Waiting for the user to resume it.
     Paused,
     Succeeded,
@@ -20,9 +22,10 @@ pub enum TaskState {
 }
 
 impl TaskState {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Queued,
         Self::Running,
+        Self::AwaitingApproval,
         Self::Paused,
         Self::Succeeded,
         Self::Failed,
@@ -34,6 +37,7 @@ impl TaskState {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
             Self::Paused => "paused",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
@@ -127,13 +131,148 @@ pub struct PendingApproval {
     #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub risk: RiskLevel,
     pub page_url: String,
+    /// The text the action would type, which the user may change before approving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Whether `GET /tasks/{id}/approvals/{approval_id}/screenshot` has the page with the
+    /// element outlined.
+    #[serde(default)]
+    pub screenshot: bool,
+    /// Milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub created_ms: u64,
+    /// When the approval is rejected if nobody answers, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub expires_ms: u64,
 }
 
 /// `POST /tasks/{id}/approvals/{approval_id}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ApprovalDecision {
     pub approve: bool,
+    /// Replaces the text the action would type (approvals with a `value` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Passed to the agent with the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One entry of `GET /approvals`: every approval waiting, across tasks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct InboxItem {
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub task_id: TaskId,
+    pub prompt: String,
+    pub approval: PendingApproval,
+}
+
+/// What a user may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Reads tasks, events and pictures.
+    Viewer,
+    /// Also creates and controls tasks, answers approvals and takes over the browser.
+    Operator,
+    /// Also manages users, tokens and the audit log.
+    Admin,
+}
+
+impl Role {
+    pub const ALL: [Self; 3] = [Self::Viewer, Self::Operator, Self::Admin];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
+    /// Whether this role includes everything `other` may do.
+    #[must_use]
+    pub fn allows(self, other: Self) -> bool {
+        self >= other
+    }
+}
+
+/// `POST /auth/login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub username: String,
+    pub password: String,
+}
+
+/// `GET /auth/me`, and the answer to a login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Me {
+    pub username: String,
+    pub role: Role,
+    /// Send back as `X-CSRF-Token` with every change made with the session cookie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csrf_token: Option<String>,
+}
+
+/// `POST /tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CreateToken {
+    pub name: String,
+    /// At most the role of the user who creates it; that role by default.
+    #[serde(default)]
+    pub role: Option<Role>,
+}
+
+/// An API token. The secret is shown once, when the token is created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct TokenInfo {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    pub role: Role,
+    pub created_ms: u64,
+    pub last_used_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// One line of the audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditEntry {
+    pub id: i64,
+    /// Milliseconds since the Unix epoch.
+    pub ts_ms: u64,
+    /// Who did it: a username, `token:<name>`, `agent` or `system`.
+    pub actor: String,
+    /// What was done, e.g. `approval.approved`, `task.created`, `login.failed`.
+    pub action: String,
+    pub task_id: Option<String>,
+    pub detail: String,
+}
+
+/// `GET /audit`: newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AuditPage {
+    pub entries: Vec<AuditEntry>,
+    /// Pass as `before` for older entries; `None` on the last page.
+    pub next_before: Option<i64>,
 }
 
 /// `GET /tasks/{id}`.

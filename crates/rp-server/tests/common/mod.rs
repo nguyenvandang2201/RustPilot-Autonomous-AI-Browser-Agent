@@ -15,6 +15,7 @@ use rp_agent::Executor;
 use rp_browser::{ApprovalNote, BatchReport, LiveFrame, LiveView, Mark, SessionOptions};
 use rp_core::{ApprovalRequest, Approver, RiskLevel, ToolCall, ToolOutcome};
 use rp_llm::ModelSettings;
+pub use rp_server::AuthConfig;
 use rp_server::{BrowserSource, LlmChoice, LlmSource, Server, ServerConfig, TaskBrowser};
 use rp_testkit::scripted::{ScriptedProvider, Step, answer, calls, fixed};
 use serde_json::{Value, json};
@@ -73,21 +74,28 @@ impl Executor for FakeBrowser {
                 number: self.count,
             }));
             if c.name == "left_click" {
-                let approved = self
+                let answer = self
                     .approver
                     .approve(&ApprovalRequest {
+                        call_id: c.id.clone(),
+                        action: c.name.clone(),
                         summary: "click \"Buy\"".into(),
                         reason: "buying something".into(),
                         risk: RiskLevel::High,
                         page_url: "https://shop.test/".into(),
+                        value: None,
+                        screenshot: Some(JPEG.to_vec()),
                     })
                     .await;
+                let approved = answer.approved;
                 // As the real session does: the agent logs the approval from this note.
                 report.approvals.push(ApprovalNote {
                     call_id: c.id.clone(),
                     reason: "buying something".into(),
                     risk: RiskLevel::High,
                     approved,
+                    note: answer.note.clone(),
+                    edited: answer.value.is_some(),
                 });
                 if !approved {
                     report.outcomes.push(ToolOutcome::error(
@@ -175,6 +183,7 @@ pub struct TestServer {
     pub app: Router,
 }
 
+/// A server without login (every request acts as a local admin).
 pub async fn start(
     dir: &Path,
     steps: usize,
@@ -182,9 +191,25 @@ pub async fn start(
     delay_ms: u64,
     parallel: usize,
 ) -> TestServer {
+    start_with(dir, steps, click, delay_ms, parallel, |c| {
+        c.auth = AuthConfig::disabled();
+    })
+    .await
+}
+
+pub async fn start_with(
+    dir: &Path,
+    steps: usize,
+    click: bool,
+    delay_ms: u64,
+    parallel: usize,
+    adjust: impl FnOnce(&mut ServerConfig),
+) -> TestServer {
     let mut config = ServerConfig::new(dir.to_path_buf());
     config.max_parallel = parallel;
     config.approval_timeout = Duration::from_secs(30);
+    config.policy_profiles.push("test".into());
+    adjust(&mut config);
     let server = Server::start(
         config,
         Arc::new(Scripts { steps, click }),

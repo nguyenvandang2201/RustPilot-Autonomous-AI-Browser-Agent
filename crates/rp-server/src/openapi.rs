@@ -4,7 +4,32 @@ use axum::http::{HeaderValue, header};
 use axum::response::{Html, IntoResponse, Response};
 use utoipa::OpenApi;
 
-use crate::routes;
+use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
+
+use crate::{audit, auth, routes};
+
+/// The two ways to authenticate: an API token, or the session cookie with its CSRF header.
+struct Security;
+
+impl utoipa::Modify for Security {
+    fn modify(&self, api: &mut utoipa::openapi::OpenApi) {
+        let c = api.components.get_or_insert_with(Default::default);
+        c.add_security_scheme(
+            "token",
+            SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+        );
+        c.add_security_scheme(
+            "session",
+            SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::new(
+                rp_protocol::SESSION_COOKIE,
+            ))),
+        );
+        api.security = Some(vec![
+            utoipa::openapi::security::SecurityRequirement::new("token", Vec::<String>::new()),
+            utoipa::openapi::security::SecurityRequirement::new("session", Vec::<String>::new()),
+        ]);
+    }
+}
 
 #[derive(OpenApi)]
 #[openapi(
@@ -13,14 +38,20 @@ use crate::routes;
     paths(
         routes::create_task, routes::list_tasks, routes::get_task, routes::get_steps,
         routes::get_events, routes::pause, routes::resume, routes::cancel,
-        routes::list_approvals, routes::decide, routes::screenshot, routes::delete_screenshots,
-        routes::artifact,
+        routes::list_approvals, routes::decide, routes::inbox, routes::approval_screenshot,
+        routes::screenshot, routes::delete_screenshots, routes::artifact,
         routes::health, routes::metrics,
+        auth::login, auth::logout, auth::me, auth::list_tokens, auth::create_token,
+        auth::revoke_token,
+        audit::list, audit::csv,
     ),
+    modifiers(&Security),
     tags(
         (name = "tasks", description = "Create and inspect tasks"),
         (name = "control", description = "Pause, resume, cancel and approvals"),
         (name = "artifacts", description = "Screenshots and files"),
+        (name = "auth", description = "Sign-in, sessions and API tokens"),
+        (name = "audit", description = "The append-only audit log (admins)"),
         (name = "operations", description = "Health and metrics"),
     )
 )]

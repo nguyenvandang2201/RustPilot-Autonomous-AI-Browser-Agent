@@ -18,11 +18,48 @@ use rp_perception::{PageTree, RefRegistry};
 
 use crate::error::BrowserError;
 
+/// Requests in flight. Each CDP event type comes through its own channel and task, so a
+/// request can be reported finished before it is reported started: such ids are kept in
+/// `ended_early` until their start arrives.
+#[derive(Default)]
+struct Inflight {
+    open: std::collections::HashMap<String, String>,
+    ended_early: std::collections::VecDeque<String>,
+}
+
+/// How many early ends are remembered.
+const MAX_ENDED_EARLY: usize = 512;
+
+impl Inflight {
+    /// `redirect`: a later hop of a request already started.
+    fn start(&mut self, id: &str, url: &str, redirect: bool) {
+        if redirect {
+            if let Some(u) = self.open.get_mut(id) {
+                url.clone_into(u);
+            }
+            return;
+        }
+        if let Some(i) = self.ended_early.iter().position(|e| e == id) {
+            self.ended_early.remove(i);
+        } else {
+            self.open.insert(id.to_owned(), url.to_owned());
+        }
+    }
+
+    fn end(&mut self, id: &str) {
+        if self.open.remove(id).is_none() {
+            if self.ended_early.len() >= MAX_ENDED_EARLY {
+                self.ended_early.pop_front();
+            }
+            self.ended_early.push_back(id.to_owned());
+        }
+    }
+}
+
 /// State shared with the tab's listener tasks.
 #[derive(Default)]
 pub(crate) struct TabWatch {
-    /// Requests in flight: id → URL.
-    inflight: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    inflight: std::sync::Mutex<Inflight>,
     last_network: std::sync::Mutex<Option<Instant>>,
     /// Main-frame navigations so far.
     pub navigations: AtomicU64,
@@ -32,14 +69,14 @@ pub(crate) struct TabWatch {
 
 impl TabWatch {
     pub fn inflight(&self) -> usize {
-        self.inflight.lock().map_or(0, |s| s.len())
+        self.inflight.lock().map_or(0, |s| s.open.len())
     }
 
     /// URLs of the requests in flight (for logs).
     pub fn inflight_urls(&self) -> Vec<String> {
         self.inflight
             .lock()
-            .map(|s| s.values().cloned().collect())
+            .map(|s| s.open.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -94,6 +131,7 @@ impl Tab {
         id: String,
         page: Page,
         viewport: (u32, u32),
+        guard: Option<&std::sync::Arc<crate::fetch_guard::FetchGuard>>,
     ) -> Result<Self, BrowserError> {
         page.execute(SetDeviceMetricsOverrideParams::new(
             i64::from(viewport.0),
@@ -105,6 +143,9 @@ impl Tab {
         page.execute(NetworkEnableParams::default()).await?;
         let watch = Arc::new(TabWatch::default());
         let mut tasks = Vec::new();
+        if let Some(g) = guard {
+            tasks.push(g.install(&page).await?);
+        }
 
         let mut started = page.event_listener::<EventRequestWillBeSent>().await?;
         let w = Arc::clone(&watch);
@@ -117,7 +158,7 @@ impl Tab {
                     continue;
                 }
                 if let Ok(mut s) = w.inflight.lock() {
-                    s.insert(ev.request_id.inner().clone(), url.clone());
+                    s.start(ev.request_id.inner(), url, ev.redirect_response.is_some());
                 }
                 w.touch();
             }
@@ -127,7 +168,7 @@ impl Tab {
         tasks.push(tokio::spawn(async move {
             while let Some(ev) = finished.next().await {
                 if let Ok(mut s) = w.inflight.lock() {
-                    s.remove(ev.request_id.inner());
+                    s.end(ev.request_id.inner());
                 }
                 w.touch();
             }
@@ -137,7 +178,7 @@ impl Tab {
         tasks.push(tokio::spawn(async move {
             while let Some(ev) = failed.next().await {
                 if let Ok(mut s) = w.inflight.lock() {
-                    s.remove(ev.request_id.inner());
+                    s.end(ev.request_id.inner());
                 }
                 w.touch();
             }
@@ -150,7 +191,7 @@ impl Tab {
                     w.navigations.fetch_add(1, Ordering::SeqCst);
                     // Requests of the old document never finish.
                     if let Ok(mut s) = w.inflight.lock() {
-                        s.clear();
+                        s.open.clear();
                     }
                 }
             }
@@ -207,5 +248,36 @@ impl Tab {
             self.tree = None;
             self.refs_generation = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Inflight;
+
+    #[test]
+    fn requests_finished_before_they_started_are_not_left_open() {
+        let mut f = Inflight::default();
+        f.start("1", "http://a/", false);
+        f.end("1");
+        assert!(f.open.is_empty());
+        // The end comes first.
+        f.end("2");
+        f.start("2", "http://b/", false);
+        assert!(f.open.is_empty());
+        // A redirect in order…
+        f.start("3", "http://c/", false);
+        f.start("3", "http://c/next", true);
+        assert_eq!(f.open.get("3").map(String::as_str), Some("http://c/next"));
+        f.end("3");
+        // …and with its end first.
+        f.end("4");
+        f.start("4", "http://d/", false);
+        f.start("4", "http://d/next", true);
+        assert!(f.open.is_empty());
+        for i in 0..2000 {
+            f.end(&format!("x{i}"));
+        }
+        assert!(f.ended_early.len() <= super::MAX_ENDED_EARLY);
     }
 }

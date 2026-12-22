@@ -12,8 +12,10 @@ use rp_agent::{
     AcceptAll, AgentDeps, AgentOptions, EventSink, Executor, Judge, LlmJudge, TaskControl,
     TraceWriter, run_task_with_id,
 };
-use rp_browser::{Browser, ChromeConfig, LiveView, Session, SessionFeatures, SessionOptions};
-use rp_core::{EventEnvelope, FailureKind, Limits, TaskId, TaskSpec};
+use rp_browser::{
+    Browser, ChromeConfig, LiveView, Session, SessionFeatures, SessionOptions, TakeoverHandle,
+};
+use rp_core::{EventEnvelope, FailureKind, Limits, TaskEvent, TaskId, TaskSpec, UserInput};
 use rp_llm::{LlmConfig, LlmProvider, ModelSettings, ProviderKind};
 use rp_memory::HintStore;
 use rp_policy::{PolicyConfig, RulePolicy};
@@ -21,6 +23,7 @@ use rp_protocol::{CreateTask, Highlight, ServerMsg, TaskSummary, encode_frame};
 use rp_store::Store;
 use tokio::sync::Semaphore;
 
+use crate::ServerConfig;
 use crate::approvals::{Approvals, UiApprover};
 use crate::error::ApiError;
 use crate::hub::Hub;
@@ -74,6 +77,10 @@ impl LlmSource for ConfigLlm {
 pub trait TaskBrowser: Executor {
     /// A viewer of the live view, if the browser has one.
     async fn live_view(&mut self) -> Option<LiveView>;
+    /// Lets a user drive the browser, if it can be driven.
+    fn takeover(&self) -> Option<TakeoverHandle> {
+        None
+    }
     async fn close(self: Box<Self>);
 }
 
@@ -81,6 +88,10 @@ pub trait TaskBrowser: Executor {
 impl TaskBrowser for Session {
     async fn live_view(&mut self) -> Option<LiveView> {
         Some(Session::live_view(self).await)
+    }
+
+    fn takeover(&self) -> Option<TakeoverHandle> {
+        Some(Session::takeover(self))
     }
 
     async fn close(self: Box<Self>) {
@@ -152,6 +163,36 @@ impl EventSink for HubSink {
     }
 }
 
+/// Records what the agent saw that matters for security in the audit log.
+struct AuditSink(Store);
+
+impl EventSink for AuditSink {
+    fn emit(&self, env: &EventEnvelope) {
+        let (action, detail) = match &env.event {
+            TaskEvent::InjectionSuspected { url, reason, .. } => {
+                ("injection.suspected", format!("{url}: {reason}"))
+            }
+            TaskEvent::TaskFinished { status, .. } => ("task.finished", format!("{status:?}")),
+            _ => return,
+        };
+        let store = self.0.clone();
+        let task = env.task_id.to_string();
+        let ts = env.ts_ms;
+        tokio::spawn(async move {
+            if let Err(e) = store.audit(ts, "agent", action, Some(&task), &detail).await {
+                tracing::error!("audit log: {e}");
+            }
+        });
+    }
+}
+
+/// Who drives a task's browser.
+struct Takeover {
+    handle: TakeoverHandle,
+    /// The connection and the user holding it, while taken over.
+    holder: Option<(u64, String)>,
+}
+
 pub(crate) struct Runner {
     pub store: Store,
     pub hub: Arc<Hub>,
@@ -159,9 +200,10 @@ pub(crate) struct Runner {
     llm: Arc<dyn LlmSource>,
     browsers: Arc<dyn BrowserSource>,
     runs_dir: PathBuf,
+    config: Arc<ServerConfig>,
     slots: Arc<Semaphore>,
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
-    approval_timeout: Duration,
+    takeovers: Mutex<HashMap<TaskId, Takeover>>,
     pub queued: AtomicUsize,
     pub running: AtomicUsize,
 }
@@ -177,7 +219,6 @@ pub(crate) fn now_ms() -> u64 {
 const MAX_PROMPT_CHARS: usize = 20_000;
 
 impl Runner {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Store,
         hub: Arc<Hub>,
@@ -185,8 +226,7 @@ impl Runner {
         llm: Arc<dyn LlmSource>,
         browsers: Arc<dyn BrowserSource>,
         runs_dir: PathBuf,
-        max_parallel: usize,
-        approval_timeout: Duration,
+        config: Arc<ServerConfig>,
     ) -> Self {
         Self {
             store,
@@ -195,9 +235,10 @@ impl Runner {
             llm,
             browsers,
             runs_dir,
-            slots: Arc::new(Semaphore::new(max_parallel.max(1))),
+            slots: Arc::new(Semaphore::new(config.max_parallel.max(1))),
+            config,
             controls: Mutex::new(HashMap::new()),
-            approval_timeout,
+            takeovers: Mutex::new(HashMap::new()),
             queued: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
         }
@@ -211,6 +252,137 @@ impl Runner {
 
     pub fn control(&self, task: TaskId) -> Option<Arc<TaskControl>> {
         self.controls().get(&task).cloned()
+    }
+
+    fn takeovers(&self) -> std::sync::MutexGuard<'_, HashMap<TaskId, Takeover>> {
+        self.takeovers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn audit(&self, actor: &str, action: &str, task: TaskId, detail: &str) {
+        let task = task.to_string();
+        if let Err(e) = self
+            .store
+            .audit(now_ms(), actor, action, Some(&task), detail)
+            .await
+        {
+            tracing::error!("audit log: {e}");
+        }
+    }
+
+    fn notice_takeover(&self, task: TaskId, active: bool, by: Option<String>) {
+        let msg = ServerMsg::Takeover {
+            task_id: task,
+            active,
+            by,
+        };
+        if let Some(ch) = self.hub.channel(task) {
+            ch.notice(&msg);
+        }
+    }
+
+    /// Hands a task's browser to the user on connection `conn`: the agent waits.
+    pub async fn take_over(&self, task: TaskId, conn: u64, who: &str) -> Result<(), ApiError> {
+        let control = self
+            .control(task)
+            .ok_or_else(|| ApiError::Conflict("the task is not running".into()))?;
+        {
+            let mut map = self.takeovers();
+            let slot = map.get_mut(&task).ok_or_else(|| {
+                ApiError::Conflict("the task has no browser that can be taken over yet".into())
+            })?;
+            match &slot.holder {
+                Some((c, _)) if *c == conn => return Ok(()),
+                Some((_, by)) => {
+                    return Err(ApiError::Conflict(format!("{by} already has the browser")));
+                }
+                None => {}
+            }
+            if !control.take_over() {
+                return Err(ApiError::Conflict(
+                    "the task cannot be taken over now".into(),
+                ));
+            }
+            slot.holder = Some((conn, who.to_owned()));
+        }
+        self.notice_takeover(task, true, Some(who.to_owned()));
+        self.audit(who, "takeover.started", task, "").await;
+        Ok(())
+    }
+
+    /// Gives the browser back to the agent. Only the holder may, unless `force`.
+    pub async fn hand_back(&self, task: TaskId, conn: u64, force: bool) -> Result<(), ApiError> {
+        let who = {
+            let mut map = self.takeovers();
+            let Some(slot) = map.get_mut(&task) else {
+                return Err(ApiError::Conflict("the task is not taken over".into()));
+            };
+            match &slot.holder {
+                Some((c, _)) if *c == conn || force => slot.holder.take().map(|(_, w)| w),
+                Some((_, by)) => {
+                    return Err(ApiError::Conflict(format!("{by} has the browser")));
+                }
+                None => return Err(ApiError::Conflict("the task is not taken over".into())),
+            }
+        };
+        if let Some(c) = self.control(task) {
+            c.hand_back();
+        }
+        self.notice_takeover(task, false, who.clone());
+        self.audit(
+            who.as_deref().unwrap_or("system"),
+            "takeover.ended",
+            task,
+            "",
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Sends input from the holder of a takeover to the browser.
+    pub async fn input(&self, task: TaskId, conn: u64, input: &UserInput) -> Result<(), ApiError> {
+        if !input.is_valid() {
+            return Err(ApiError::BadRequest("invalid input event".into()));
+        }
+        let handle = {
+            let map = self.takeovers();
+            match map.get(&task) {
+                Some(Takeover {
+                    handle,
+                    holder: Some((c, _)),
+                }) if *c == conn => handle.clone(),
+                _ => {
+                    return Err(ApiError::Conflict(
+                        "take the browser over before sending input".into(),
+                    ));
+                }
+            }
+        };
+        handle
+            .send(input)
+            .await
+            .map_err(|e| ApiError::Conflict(format!("the browser did not take the input: {e}")))
+    }
+
+    /// A connection closed: whatever it held goes back to the agent.
+    pub async fn release(&self, conn: u64) {
+        let held: Vec<TaskId> = self
+            .takeovers()
+            .iter()
+            .filter(|(_, t)| t.holder.as_ref().is_some_and(|(c, _)| *c == conn))
+            .map(|(id, _)| *id)
+            .collect();
+        for task in held {
+            let _ = self.hand_back(task, conn, false).await;
+        }
+    }
+
+    /// Who holds a task's browser, if anyone.
+    pub fn takeover_holder(&self, task: TaskId) -> Option<String> {
+        self.takeovers()
+            .get(&task)
+            .and_then(|t| t.holder.as_ref().map(|(_, w)| w.clone()))
     }
 
     pub async fn shutdown(&self) {
@@ -232,11 +404,17 @@ impl Runner {
                 "the prompt is longer than {MAX_PROMPT_CHARS} characters"
             )));
         }
-        let policy_profile = req.policy_profile.unwrap_or_else(|| "default".into());
-        // Only the built-in profiles: a request must not make the server read a file.
-        if !matches!(policy_profile.as_str(), "default" | "test") {
+        let allowed = &self.config.policy_profiles;
+        let policy_profile = req
+            .policy_profile
+            .or_else(|| allowed.first().cloned())
+            .unwrap_or_else(|| "default".into());
+        // Only built-in profiles the server allows: a request must not make the server
+        // read a file.
+        if !allowed.contains(&policy_profile) {
             return Err(ApiError::BadRequest(format!(
-                "unknown policy profile `{policy_profile}` (default, test)"
+                "unknown policy profile `{policy_profile}` ({})",
+                allowed.join(", ")
             )));
         }
         let policy = PolicyConfig::load(&policy_profile)
@@ -308,6 +486,13 @@ impl Runner {
     }
 
     async fn finish(&self, id: TaskId) {
+        if let Some(Takeover {
+            holder: Some((_, who)),
+            ..
+        }) = self.takeovers().remove(&id)
+        {
+            self.notice_takeover(id, false, Some(who));
+        }
         self.hub.close(id).await;
         self.approvals.clear(id);
         self.controls().remove(&id);
@@ -360,20 +545,30 @@ impl Runner {
                 return;
             }
         };
+        // The shorter of the server's wait and the policy profile's.
+        let timeout = self
+            .config
+            .approval_timeout
+            .min(Duration::from_secs(policy.approval.timeout_secs));
         let approver = Arc::new(UiApprover {
             task: id,
             approvals: Arc::clone(&self.approvals),
             hub: Arc::clone(&self.hub),
+            store: self.store.clone(),
             control: Arc::clone(&control),
-            timeout: self.approval_timeout,
+            timeout,
         });
+        let mut features = choice.features.clone();
+        if features.secrets.is_none() {
+            features.secrets.clone_from(&self.config.secrets);
+        }
         let opened = self
             .browsers
             .open(SessionOptions {
                 policy: Arc::new(RulePolicy::new(policy)),
                 approver,
                 download_dir: trace.dir().join("downloads"),
-                features: choice.features.clone(),
+                features,
             })
             .await;
         let mut browser = match opened {
@@ -390,6 +585,15 @@ impl Runner {
                 return;
             }
         };
+        if let Some(handle) = browser.takeover() {
+            self.takeovers().insert(
+                id,
+                Takeover {
+                    handle,
+                    holder: None,
+                },
+            );
+        }
         let forwarders = match browser.live_view().await {
             Some(view) => self.forward_live_view(id, view),
             None => Vec::new(),
@@ -410,6 +614,7 @@ impl Runner {
             sinks: vec![
                 trace.clone() as Arc<dyn EventSink>,
                 Arc::new(HubSink(Arc::clone(&self.hub))),
+                Arc::new(AuditSink(self.store.clone())),
             ],
             trace: Some(trace),
             control: Some(control),

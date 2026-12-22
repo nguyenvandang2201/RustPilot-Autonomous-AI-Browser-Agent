@@ -1,4 +1,4 @@
-//! Pause, resume and cancel a running task from outside the agent loop.
+//! Pause, resume, take over and cancel a running task from outside the agent loop.
 
 use tokio::sync::watch;
 
@@ -7,6 +7,8 @@ use tokio::sync::watch;
 pub enum ControlState {
     Run,
     Pause,
+    /// The user drives the browser; the agent waits and reads the page again afterwards.
+    Takeover,
     Cancel,
 }
 
@@ -64,6 +66,31 @@ impl TaskControl {
         self.state() != ControlState::Cancel
     }
 
+    /// Hands the browser to the user: the agent stops before its next browser call.
+    /// Returns false when the task is cancelled or already taken over.
+    pub fn take_over(&self) -> bool {
+        self.state.send_if_modified(|s| {
+            if matches!(s, ControlState::Run | ControlState::Pause) {
+                *s = ControlState::Takeover;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Gives the browser back to the agent. Returns false unless it was taken over.
+    pub fn hand_back(&self) -> bool {
+        self.state.send_if_modified(|s| {
+            if *s == ControlState::Takeover {
+                *s = ControlState::Run;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     /// Stops the task for good.
     pub fn cancel(&self) {
         self.state.send_replace(ControlState::Cancel);
@@ -75,13 +102,18 @@ impl TaskControl {
         let _ = rx.wait_for(|s| *s == ControlState::Cancel).await;
     }
 
-    /// Waits while the task is paused and returns the state that ended the wait.
-    pub(crate) async fn wait_while_paused(&self) -> ControlState {
+    /// Waits while the task is in `state` and returns the state that ended the wait.
+    pub(crate) async fn wait_while(&self, state: ControlState) -> ControlState {
         let mut rx = self.state.subscribe();
-        match rx.wait_for(|s| *s != ControlState::Pause).await {
+        match rx.wait_for(|s| *s != state).await {
             Ok(s) => *s,
             Err(_) => ControlState::Cancel,
         }
+    }
+
+    /// Waits while the task is paused and returns the state that ended the wait.
+    pub(crate) async fn wait_while_paused(&self) -> ControlState {
+        self.wait_while(ControlState::Pause).await
     }
 }
 
@@ -111,5 +143,31 @@ mod tests {
         assert!(!c.resume(), "a cancelled task stays cancelled");
         assert!(!c.pause());
         c.cancelled().await;
+    }
+
+    #[tokio::test]
+    async fn takeover_holds_until_handed_back() {
+        let c = Arc::new(TaskControl::new());
+        assert!(!c.hand_back());
+        assert!(c.take_over());
+        assert!(!c.take_over());
+        c.resume();
+        assert_eq!(
+            c.state(),
+            ControlState::Takeover,
+            "resume does not end a takeover"
+        );
+        let waiter = tokio::spawn({
+            let c = Arc::clone(&c);
+            async move { c.wait_while(ControlState::Takeover).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        assert!(c.hand_back());
+        assert_eq!(waiter.await.unwrap(), ControlState::Run);
+        assert!(c.pause());
+        assert!(c.take_over(), "a paused task can be taken over");
+        c.cancel();
+        assert!(!c.take_over());
     }
 }

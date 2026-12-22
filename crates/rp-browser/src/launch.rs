@@ -25,6 +25,9 @@ pub struct ChromeConfig {
     pub no_sandbox: bool,
     /// Fixed viewport in CSS pixels; screenshots have exactly this size.
     pub viewport: (u32, u32),
+    /// More command-line switches, such as the egress proxy of the policy
+    /// (`rp_policy::egress::chrome_args`).
+    pub extra_args: Vec<String>,
 }
 
 impl Default for ChromeConfig {
@@ -34,6 +37,7 @@ impl Default for ChromeConfig {
             headful: false,
             no_sandbox: false,
             viewport: (1280, 800),
+            extra_args: Vec::new(),
         }
     }
 }
@@ -198,6 +202,9 @@ impl Browser {
         }
         if cfg.headful {
             builder = builder.with_head();
+        }
+        if !cfg.extra_args.is_empty() {
+            builder = builder.args(cfg.extra_args.iter().map(String::as_str));
         }
         let config = builder.build().map_err(BrowserError::Launch)?;
         let (browser, mut handler) = chromey::Browser::launch(config)

@@ -5,13 +5,15 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::use_params_map;
 use rp_core::TaskId;
 use rp_protocol::{
-    ControlAction, Highlight, PendingApproval, ServerMsg, StepView, TaskState, TaskSummary,
-    apply_event,
+    ClientMsg, ControlAction, Highlight, PendingApproval, Role, ServerMsg, StepView, TaskState,
+    TaskSummary, apply_event,
 };
 
-use crate::components::{LiveView, ScreenshotView, StateBadge, Timeline, clock, now_ms};
+use crate::components::{
+    ApprovalCard, LiveView, ScreenshotView, StateBadge, Timeline, clock, now_ms,
+};
 use crate::socket::{self, Incoming};
-use crate::{api, view};
+use crate::{api, auth, view};
 
 /// `/tasks/:id`: a new view for every task id.
 #[component]
@@ -54,6 +56,23 @@ fn TaskView(id: TaskId) -> impl IntoView {
     let selected = RwSignal::new(None::<u32>);
     let error = RwSignal::new(None::<String>);
     let missing = RwSignal::new(false);
+    // Who drives the browser instead of the agent, if anyone.
+    let taken_by = RwSignal::new(None::<String>);
+    let session = auth::session();
+    let operator = move || session.can(Role::Operator);
+    let me = move || {
+        session
+            .me
+            .with(|m| m.as_ref().map(|m| m.username.clone()))
+            .unwrap_or_default()
+    };
+    // Mine when the holder's name starts with my user name (a token adds its name).
+    let driving = Signal::derive(move || {
+        taken_by.with(|t| {
+            t.as_ref()
+                .is_some_and(|by| by == &me() || by.starts_with(&format!("{} (", me())))
+        })
+    });
 
     let add_approval = move |a: PendingApproval| {
         approvals.try_update(|list| {
@@ -82,6 +101,7 @@ fn TaskView(id: TaskId) -> impl IntoView {
                 if task.state.is_final() {
                     highlight.try_set(None);
                     approvals.try_set(Vec::new());
+                    taken_by.try_set(None);
                 }
             }
             Incoming::Msg(ServerMsg::Approval { approval, .. }) => add_approval(approval.clone()),
@@ -90,6 +110,9 @@ fn TaskView(id: TaskId) -> impl IntoView {
             }
             Incoming::Msg(ServerMsg::Highlight { highlight: h, .. }) => {
                 highlight.try_set(*h);
+            }
+            Incoming::Msg(ServerMsg::Takeover { active, by, .. }) => {
+                taken_by.try_set(if *active { by.clone() } else { None });
             }
             Incoming::Msg(_) => {}
         }),
@@ -141,11 +164,10 @@ fn TaskView(id: TaskId) -> impl IntoView {
             }
         });
     };
-    let decide = move |approval: String, approve: bool| {
-        spawn_local(async move {
-            if let Err(e) = api::decide(id, &approval, approve).await {
-                error.try_set(Some(e));
-            }
+    let take_over = move |active: bool| {
+        socket::send(&ClientMsg::Takeover {
+            task_id: id,
+            active,
         });
     };
 
@@ -197,15 +219,28 @@ fn TaskView(id: TaskId) -> impl IntoView {
                         <h1>{move || summary.with(|s| s.as_ref().map(|s| s.prompt.clone()))}</h1>
                     </div>
                     <div class="controls">
-                        <Show when=move || state().is_some_and(view::can_pause)>
+                        <Show when=move || operator() && active() && taken_by.with(Option::is_none)>
+                            <button
+                                title="Drive the browser yourself (log in, solve a CAPTCHA); the agent waits"
+                                on:click=move |_| take_over(true)
+                            >
+                                "Take over"
+                            </button>
+                        </Show>
+                        <Show when=move || driving.get()>
+                            <button class="primary" on:click=move |_| take_over(false)>
+                                "Hand back to the agent"
+                            </button>
+                        </Show>
+                        <Show when=move || operator() && state().is_some_and(view::can_pause)>
                             <button on:click=move |_| act(ControlAction::Pause)>"Pause"</button>
                         </Show>
-                        <Show when=move || state().is_some_and(view::can_resume)>
+                        <Show when=move || operator() && state().is_some_and(view::can_resume)>
                             <button class="primary" on:click=move |_| act(ControlAction::Resume)>
                                 "Resume"
                             </button>
                         </Show>
-                        <Show when=move || state().is_some_and(view::can_cancel)>
+                        <Show when=move || operator() && state().is_some_and(view::can_cancel)>
                             <button class="danger" on:click=move |_| act(ControlAction::Cancel)>
                                 "Cancel"
                             </button>
@@ -240,31 +275,25 @@ fn TaskView(id: TaskId) -> impl IntoView {
                     {move || start_url.get().map(|u| view! { " · starts at " <code>{u}</code> })}
                 </p>
                 {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+                {move || {
+                    taken_by
+                        .get()
+                        .map(|by| {
+                            view! {
+                                <p class="takeover-note">
+                                    {if driving.get() {
+                                        "You have the browser: click and type on the live view. The agent waits until you hand it back.".to_owned()
+                                    } else {
+                                        format!("{by} has taken over the browser; the agent waits.")
+                                    }}
+                                </p>
+                            }
+                        })
+                }}
                 <For
                     each=move || approvals.get()
                     key=|a| a.id.clone()
-                    children=move |a| {
-                        let yes = a.id.clone();
-                        let no = a.id.clone();
-                        view! {
-                            <div class=format!("approval-box risk-{:?}", a.risk).to_lowercase()>
-                                <div>
-                                    <strong>"Approval needed: "</strong>
-                                    {a.summary.clone()}
-                                    <div class="why">{a.reason.clone()}</div>
-                                    <div class="where">{a.page_url.clone()}</div>
-                                </div>
-                                <div class="controls">
-                                    <button class="primary" on:click=move |_| decide(yes.clone(), true)>
-                                        "Allow"
-                                    </button>
-                                    <button class="danger" on:click=move |_| decide(no.clone(), false)>
-                                        "Refuse"
-                                    </button>
-                                </div>
-                            </div>
-                        }
-                    }
+                    children=move |a| view! { <ApprovalCard task=id approval=a /> }
                 />
                 {move || {
                     summary
@@ -341,7 +370,10 @@ fn TaskView(id: TaskId) -> impl IntoView {
                                     .into_any()
                             }
                             None if active() => {
-                                view! { <LiveView frame=frame highlight=highlight /> }.into_any()
+                                view! {
+                                    <LiveView task=id frame=frame highlight=highlight driving=driving />
+                                }
+                                    .into_any()
                             }
                             None => view! { <div class="screen placeholder">"—"</div> }.into_any(),
                         }}

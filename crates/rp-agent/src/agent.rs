@@ -88,6 +88,10 @@ pub struct RunStats {
     pub compactions: u32,
     /// Site hints shown at the start.
     pub hints_shown: u32,
+    /// Pages whose content looked like instructions aimed at the agent.
+    pub injections: u32,
+    /// Times the user took over the browser.
+    pub takeovers: u32,
 }
 
 /// The result of a run.
@@ -210,6 +214,28 @@ impl Run<'_> {
         self.stats.helper_usage.add(u);
     }
 
+    /// Waits while the user drives the browser. Returns whether they did.
+    async fn hold_for_takeover(&mut self, exec: &mut dyn Executor) -> bool {
+        let Some(control) = self.deps.control.clone() else {
+            return false;
+        };
+        if control.state() != ControlState::Takeover {
+            return false;
+        }
+        self.stats.takeovers += 1;
+        self.emit(TaskEvent::Takeover {
+            step: self.step,
+            active: true,
+        });
+        control.wait_while(ControlState::Takeover).await;
+        exec.after_takeover().await;
+        self.emit(TaskEvent::Takeover {
+            step: self.step,
+            active: false,
+        });
+        true
+    }
+
     fn set_plan(&mut self, plan: Plan) {
         self.plan = plan;
         self.emit(TaskEvent::PlanUpdated {
@@ -229,6 +255,25 @@ impl Run<'_> {
         for call in calls {
             let started = Instant::now();
             let browser_call = call.toolset.is_some() || tools::is_browser_member(&call.name);
+            if browser_call && !failed && self.hold_for_takeover(&mut *exec).await {
+                // The page may have changed under the call; let the model look again.
+                failed = true;
+                self.propose(call);
+                let outcome = ToolOutcome::error(
+                    call,
+                    "Not run: the user took over the browser meanwhile. Read the page again \
+                     before acting; references from before are no longer valid.",
+                );
+                self.emit(TaskEvent::ActionExecuted {
+                    step: self.step,
+                    call_id: call.id.clone(),
+                    is_error: true,
+                    summary: summary_of(&outcome),
+                    duration_ms: 0,
+                });
+                outcomes.push(outcome);
+                continue;
+            }
             if !browser_call || failed {
                 self.propose(call);
             }
@@ -261,6 +306,16 @@ impl Run<'_> {
                         step: self.step,
                         call_id: a.call_id.clone(),
                         approved: a.approved,
+                        edited: a.edited,
+                        note: a.note.clone(),
+                    });
+                }
+                for i in &report.injections {
+                    self.stats.injections += 1;
+                    self.emit(TaskEvent::InjectionSuspected {
+                        step: self.step,
+                        url: i.url.clone(),
+                        reason: i.reason.clone(),
                     });
                 }
                 if let Some(detail) = report.crashed {
@@ -720,14 +775,31 @@ async fn drive(
     while run.step < limits.max_steps {
         if let Some(control) = run.deps.control.clone() {
             let next = run.step + 1;
-            if control.state() == ControlState::Pause {
-                run.emit(TaskEvent::Paused { step: next });
-                let paused_at = Instant::now();
-                let state = control.wait_while_paused().await;
-                // Time spent paused does not count against the time budget.
-                started += paused_at.elapsed();
-                if state != ControlState::Cancel {
-                    run.emit(TaskEvent::Resumed { step: next });
+            loop {
+                match control.state() {
+                    ControlState::Pause => {
+                        run.emit(TaskEvent::Paused { step: next });
+                        let paused_at = Instant::now();
+                        let state = control.wait_while_paused().await;
+                        // Time spent paused does not count against the time budget.
+                        started += paused_at.elapsed();
+                        if state == ControlState::Run {
+                            run.emit(TaskEvent::Resumed { step: next });
+                        }
+                    }
+                    ControlState::Takeover => {
+                        let held = Instant::now();
+                        run.hold_for_takeover(&mut *exec).await;
+                        started += held.elapsed();
+                        run.hint(
+                            session.as_mut(),
+                            "The user controlled the browser for a while. The page may have \
+                             changed: read it again before acting, and do not reuse element \
+                             references from before."
+                                .into(),
+                        );
+                    }
+                    ControlState::Run | ControlState::Cancel => break,
                 }
             }
             if control.state() == ControlState::Cancel {

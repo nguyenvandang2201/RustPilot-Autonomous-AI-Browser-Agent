@@ -10,6 +10,7 @@ pub fn state_label(s: TaskState) -> &'static str {
     match s {
         TaskState::Queued => "Queued",
         TaskState::Running => "Running",
+        TaskState::AwaitingApproval => "Awaiting approval",
         TaskState::Paused => "Paused",
         TaskState::Succeeded => "Succeeded",
         TaskState::Failed => "Failed",
@@ -25,7 +26,7 @@ pub fn is_active(s: TaskState) -> bool {
 
 #[must_use]
 pub fn can_pause(s: TaskState) -> bool {
-    s == TaskState::Running
+    matches!(s, TaskState::Running | TaskState::AwaitingApproval)
 }
 
 #[must_use]
@@ -180,6 +181,56 @@ pub fn parse_optional<T: std::str::FromStr>(text: &str, what: &str) -> Result<Op
         .map_err(|_| format!("{what}: `{text}` is not a number"))
 }
 
+/// Where a pointer is over the live picture, as fractions of its width and height.
+#[must_use]
+pub fn pointer_fraction(client: (f64, f64), rect: (f64, f64, f64, f64)) -> (f64, f64) {
+    let (left, top, width, height) = rect;
+    let f = |v: f64, start: f64, size: f64| {
+        if size > 0.0 {
+            ((v - start) / size).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    (f(client.0, left, width), f(client.1, top, height))
+}
+
+/// DevTools modifier bits: Alt 1, Ctrl 2, Meta 4, Shift 8.
+#[must_use]
+pub fn modifiers(alt: bool, ctrl: bool, meta: bool, shift: bool) -> u8 {
+    u8::from(alt) | (u8::from(ctrl) << 1) | (u8::from(meta) << 2) | (u8::from(shift) << 3)
+}
+
+/// "4:05 left" until an approval is refused.
+#[must_use]
+pub fn time_left(expires_ms: u64, now_ms: u64) -> String {
+    if expires_ms == 0 {
+        return String::new();
+    }
+    let s = expires_ms.saturating_sub(now_ms).div_ceil(1000);
+    if s == 0 {
+        "refusing…".into()
+    } else {
+        format!("{}:{:02} left", s / 60, s % 60)
+    }
+}
+
+/// The value to send with an approval: only when the user changed it.
+#[must_use]
+pub fn edited_value(original: Option<&str>, current: &str) -> Option<String> {
+    match original {
+        Some(o) if o != current => Some(current.to_owned()),
+        _ => None,
+    }
+}
+
+/// A note to send, or none when it is blank.
+#[must_use]
+pub fn note_of(text: &str) -> Option<String> {
+    let t = text.trim();
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use rp_core::TaskId;
@@ -202,6 +253,37 @@ mod tests {
             answer: None,
             failure: None,
         }
+    }
+
+    #[test]
+    fn takeover_and_approval_helpers() {
+        assert_eq!(
+            pointer_fraction((150.0, 60.0), (50.0, 10.0, 400.0, 200.0)),
+            (0.25, 0.25)
+        );
+        assert_eq!(
+            pointer_fraction((0.0, 999.0), (50.0, 10.0, 400.0, 200.0)),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            pointer_fraction((1.0, 1.0), (0.0, 0.0, 0.0, 0.0)),
+            (0.0, 0.0)
+        );
+        assert_eq!(modifiers(false, true, false, true), 10);
+        assert_eq!(modifiers(true, false, true, false), 5);
+        assert_eq!(time_left(10_000, 5_500), "0:05 left");
+        assert_eq!(time_left(400_000, 155_000), "4:05 left");
+        assert_eq!(time_left(1_000, 2_000), "refusing…");
+        assert_eq!(time_left(0, 2_000), "");
+        assert_eq!(edited_value(Some("a"), "a"), None);
+        assert_eq!(edited_value(Some("a"), "b").as_deref(), Some("b"));
+        assert_eq!(edited_value(None, "b"), None);
+        assert_eq!(note_of("  "), None);
+        assert_eq!(note_of(" ok ").as_deref(), Some("ok"));
+        assert_eq!(
+            state_label(TaskState::AwaitingApproval),
+            "Awaiting approval"
+        );
     }
 
     #[test]

@@ -80,9 +80,13 @@ pub struct RunArgs {
     /// Open this page before the model starts.
     #[arg(long)]
     pub start_url: Option<String>,
-    /// Policy profile (`default`, `test`) or a policy file.
+    /// Policy profile (`default`, `strict`, `research`, `trusted-site`, `test`) or a policy
+    /// file.
     #[arg(long, default_value = "default")]
     pub policy: String,
+    /// Secrets vault the agent may type from (passphrase in RP_VAULT_PASSPHRASE).
+    #[arg(long)]
+    pub vault: Option<PathBuf>,
     #[arg(long)]
     pub max_steps: Option<u32>,
     /// Time budget in seconds.
@@ -207,8 +211,15 @@ pub async fn run(args: RunArgs) -> anyhow::Result<bool> {
     let approver: Arc<dyn Approver> = Arc::new(TerminalApprover::new());
     let human: Arc<dyn Human> = Arc::new(TerminalHuman::new());
 
-    let (session_features, options) = features(&args.common, &llm)?;
-    let browser = Browser::launch(&chrome(&args.common)).await?;
+    let (mut session_features, options) = features(&args.common, &llm)?;
+    if let Some(path) = &args.vault {
+        let vault = rp_policy::Vault::open(path, &crate::admin::vault_passphrase()?)
+            .with_context(|| format!("opening the vault {}", path.display()))?;
+        session_features.secrets = Some(Arc::new(vault));
+    }
+    let mut chrome_config = chrome(&args.common);
+    chrome_config.extra_args = rp_policy::egress::chrome_args(&policy_config.network);
+    let browser = Browser::launch(&chrome_config).await?;
     let outcome = async {
         let mut session = browser
             .new_session(SessionOptions {

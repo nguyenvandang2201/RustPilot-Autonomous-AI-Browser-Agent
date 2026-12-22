@@ -27,8 +27,9 @@ use rp_browser::{Browser, ChromeConfig, Session, SessionOptions};
 use rp_core::{ApprovalRequest, Approver, ToolCall};
 use rp_llm::ModelSettings;
 use rp_policy::{PolicyConfig, RulePolicy};
-use rp_server::{ChromeSource, LlmChoice, LlmSource, Server, ServerConfig};
-use rp_testkit::scripted::{ScriptedProvider, Step, answer, calls, find_ref, fixed};
+use rp_protocol::Role;
+use rp_server::{AuthConfig, ChromeSource, LlmChoice, LlmSource, Server, ServerConfig};
+use rp_testkit::scripted::{ScriptedProvider, Step, answer, calls, find_ref, fixed, step};
 use rp_testkit::{FixtureServer, fixtures_dir};
 use serde_json::{Value, json};
 
@@ -52,12 +53,13 @@ impl LlmSource for Scripts {
     }
 }
 
-struct Refuse;
+/// The person's own browser: what they do there is up to them.
+struct Allow;
 
 #[async_trait::async_trait]
-impl Approver for Refuse {
-    async fn approve(&self, _: &ApprovalRequest) -> bool {
-        false
+impl Approver for Allow {
+    async fn approve(&self, _: &ApprovalRequest) -> rp_core::ApprovalAnswer {
+        rp_core::ApprovalAnswer::yes()
     }
 }
 
@@ -90,9 +92,21 @@ async fn server_with(
     parallel: usize,
     web_dir: Option<PathBuf>,
 ) -> TestServer {
+    server_auth(data, scripts, parallel, web_dir, AuthConfig::disabled()).await
+}
+
+async fn server_auth(
+    data: &std::path::Path,
+    scripts: Vec<Vec<Step>>,
+    parallel: usize,
+    web_dir: Option<PathBuf>,
+    auth: AuthConfig,
+) -> TestServer {
     let mut config = ServerConfig::new(data.to_path_buf());
     config.web_dir = web_dir;
     config.max_parallel = parallel;
+    config.auth = auth;
+    config.policy_profiles.push("test".into());
     let server = Server::start(
         config,
         Arc::new(Scripts(Mutex::new(scripts.into()))),
@@ -117,7 +131,7 @@ impl Viewer {
         let session = browser
             .new_session(SessionOptions {
                 policy: Arc::new(RulePolicy::new(PolicyConfig::load("test").unwrap())),
-                approver: Arc::new(Refuse),
+                approver: Arc::new(Allow),
                 download_dir: dir.join("viewer-downloads"),
                 features: Default::default(),
             })
@@ -464,5 +478,204 @@ async fn five_tasks_run_at_once_in_one_chrome_each_with_its_own_live_view() {
     for id in &ids {
         wait_state(&s.app, &id.to_string(), "succeeded").await;
     }
+    s.stop().await;
+}
+
+/// A REST call with an API token.
+async fn call_as(
+    app: &axum::Router,
+    token: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (axum::http::StatusCode, Value) {
+    use tower::ServiceExt as _;
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(b) => {
+            req = req.header("content-type", "application/json");
+            axum::body::Body::from(b.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Signs in through the login page, opens a task that needs approval, sees the page with
+/// the button outlined, and refuses with a note; the decision is in the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Chrome (RP_CHROME_PATH) and the built UI (trunk build)"]
+async fn an_operator_signs_in_and_answers_an_approval() {
+    const PASSWORD: &str = "a long enough password";
+    let dir = TempDir::new();
+    let site = FixtureServer::start(fixtures_dir()).await.unwrap();
+    let order = vec![
+        fixed(calls(vec![(
+            "read_page",
+            json!({ "filter": "interactive" }),
+        )])),
+        step(|v| {
+            let r = v.ref_of("button \"Đặt hàng\"").expect("the order button");
+            calls(vec![(
+                "left_click",
+                json!({ "target": { "type": "ref", "ref": r } }),
+            )])
+        }),
+        fixed(answer("Không đặt hàng: người dùng từ chối.")),
+    ];
+    let t = server_auth(
+        dir.path(),
+        vec![order],
+        2,
+        Some(web_dist()),
+        AuthConfig::default(),
+    )
+    .await;
+    let store = t.server.store().clone();
+    let hash = rp_server::auth::hash_password(PASSWORD).unwrap();
+    store
+        .create_user("op", &hash, Role::Operator, 0)
+        .await
+        .unwrap();
+    store
+        .create_user("boss", &hash, Role::Admin, 0)
+        .await
+        .unwrap();
+    let admin_token = "rpt_test-admin-token";
+    store
+        .create_token(&rp_store::NewToken {
+            id: "t-admin",
+            name: "test",
+            username: "boss",
+            role: Role::Admin,
+            token_sha256: &rp_store::sha256_hex(admin_token.as_bytes()),
+            created_ms: 0,
+        })
+        .await
+        .unwrap();
+    let s = listen(t).await;
+    let base = format!("http://{}", s.addr);
+    let mut viewer = Viewer::open(dir.path()).await;
+
+    // Signed out, every page is the login form.
+    viewer.goto(&format!("{base}/approvals")).await;
+    viewer
+        .wait_text("button[type=submit]", "the login form", |t| t == "Sign in")
+        .await;
+    viewer.shot("a1-login").await;
+    let form = viewer
+        .run("read_page", json!({ "filter": "interactive" }))
+        .await;
+    let name = find_ref(&form, "textbox \"Name\"").unwrap_or_else(|| panic!("{form}"));
+    let password = find_ref(&form, "\"Password\"").unwrap_or_else(|| panic!("{form}"));
+    let submit = find_ref(&form, "button \"Sign in\"").unwrap();
+    for (r, v) in [(name, "op"), (password, PASSWORD)] {
+        viewer
+            .run(
+                "form_input",
+                json!({ "target": { "type": "ref", "ref": r }, "value": v }),
+            )
+            .await;
+    }
+    viewer
+        .run(
+            "left_click",
+            json!({ "target": { "type": "ref", "ref": submit } }),
+        )
+        .await;
+    viewer
+        .wait_text(".who", "the signed-in user", |t| {
+            t.contains("op (operator)")
+        })
+        .await;
+
+    let (status, task) = call_as(
+        &s.app,
+        admin_token,
+        Method::POST,
+        "/api/v1/tasks",
+        Some(json!({
+            "prompt": "Đặt hàng giỏ hàng.",
+            "start_url": site.url("shop/cart.html"),
+            "policy_profile": "test",
+        })),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{task}");
+    let id = task["id"].as_str().unwrap().to_owned();
+
+    // The inbox lists it; the task page shows the page with the button outlined.
+    viewer.goto(&format!("{base}/approvals")).await;
+    let card = viewer
+        .wait_text(".approval-box", "the approval in the inbox", |t| {
+            t.contains("Approval needed")
+        })
+        .await;
+    assert!(card.contains("left"), "a countdown: {card}");
+    viewer.goto(&format!("{base}/tasks/{id}")).await;
+    viewer
+        .wait_text(".badge", "the waiting state", |t| t == "Awaiting approval")
+        .await;
+    viewer
+        .wait_text("img.approval-shot", "the outlined picture", |_| true)
+        .await;
+    viewer.shot("a2-approval").await;
+    let page = viewer
+        .run("read_page", json!({ "filter": "interactive" }))
+        .await;
+    let note =
+        find_ref(&page, "\"Note for the agent (optional)\"").unwrap_or_else(|| panic!("{page}"));
+    let refuse = find_ref(&page, "button \"Refuse\"").unwrap();
+    viewer
+        .run(
+            "form_input",
+            json!({ "target": { "type": "ref", "ref": note }, "value": "Đừng đặt hàng." }),
+        )
+        .await;
+    viewer
+        .run(
+            "left_click",
+            json!({ "target": { "type": "ref", "ref": refuse } }),
+        )
+        .await;
+    viewer
+        .wait_text(".result.ok", "the answer", |t| t.contains("Không đặt hàng"))
+        .await;
+
+    let (_, audit) = call_as(
+        &s.app,
+        admin_token,
+        Method::GET,
+        &format!("/api/v1/audit?task_id={id}"),
+        None,
+    )
+    .await;
+    let rejected = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "approval.rejected")
+        .unwrap_or_else(|| panic!("{audit}"))
+        .clone();
+    assert_eq!(rejected["actor"], "op");
+    assert!(
+        rejected["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Đừng đặt hàng.")
+    );
+
+    viewer.close().await;
     s.stop().await;
 }

@@ -9,18 +9,20 @@
 //! queued when the client is slow.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures::{SinkExt as _, StreamExt as _};
 use rp_core::TaskId;
-use rp_protocol::{ClientMsg, ServerMsg};
+use rp_protocol::{ApprovalDecision, ClientMsg, Role, ServerMsg};
+use rp_store::Principal;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::AppState;
+use crate::auth::{Auth, require};
 use crate::hub::{Live, text};
 
 /// Largest message a client may send.
@@ -32,10 +34,20 @@ const MAX_SUBSCRIPTIONS: usize = 32;
 /// Stored events sent per page when replaying a finished task.
 const REPLAY_PAGE: u32 = 500;
 
-pub(crate) async fn upgrade(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+/// Input events one connection may send a second while it has the browser.
+const MAX_INPUT_PER_SEC: u32 = 200;
+
+/// Numbers the connections, so a takeover belongs to one.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) async fn upgrade(
+    State(state): State<AppState>,
+    Auth(p): Auth,
+    ws: WebSocketUpgrade,
+) -> Response {
     ws.max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
-        .on_upgrade(move |socket| connection(state, socket))
+        .on_upgrade(move |socket| connection(state, p, socket))
 }
 
 /// Counts open connections for the metrics.
@@ -49,6 +61,10 @@ impl Drop for Counted {
 
 struct Connection {
     state: AppState,
+    who: Principal,
+    id: u64,
+    /// Input events in the current second.
+    inputs: (std::time::Instant, u32),
     out: mpsc::Sender<Message>,
     follows: HashMap<TaskId, JoinHandle<()>>,
     watch: Option<JoinHandle<()>>,
@@ -65,7 +81,7 @@ impl Drop for Connection {
     }
 }
 
-async fn connection(state: AppState, socket: WebSocket) {
+async fn connection(state: AppState, who: Principal, socket: WebSocket) {
     state.ws_clients.fetch_add(1, Ordering::Relaxed);
     let _counted = Counted(state.clone());
     let (mut sink, mut stream) = socket.split();
@@ -81,6 +97,9 @@ async fn connection(state: AppState, socket: WebSocket) {
 
     let mut conn = Connection {
         state,
+        who,
+        id: NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed),
+        inputs: (std::time::Instant::now(), 0),
         out,
         follows: HashMap::new(),
         watch: None,
@@ -99,6 +118,8 @@ async fn connection(state: AppState, socket: WebSocket) {
             break;
         }
     }
+    // A takeover ends with the connection that holds it.
+    conn.state.runner.release(conn.id).await;
     drop(conn);
     // The writer ends once every sender (the follow tasks too) is gone.
     let _ = writer.await;
@@ -140,7 +161,9 @@ impl Connection {
                 }
             }
             ClientMsg::Control { task_id, action } => {
-                if let Err(e) = crate::routes::control(&self.state, task_id, action).await {
+                if let Err(e) =
+                    crate::routes::control(&self.state, &self.who, task_id, action).await
+                {
                     self.error(e.to_string()).await;
                 }
             }
@@ -148,10 +171,59 @@ impl Connection {
                 task_id,
                 approval_id,
                 approve,
+                value,
+                note,
             } => {
-                if !self.state.approvals.decide(task_id, &approval_id, approve) {
-                    self.error(format!("no pending approval `{approval_id}`"))
-                        .await;
+                let d = ApprovalDecision {
+                    approve,
+                    value,
+                    note,
+                };
+                match crate::routes::decide_approval(
+                    &self.state,
+                    &self.who,
+                    task_id,
+                    &approval_id,
+                    d,
+                ) {
+                    Ok(()) => {}
+                    Err(crate::ApiError::NotFound) => {
+                        self.error(format!("no pending approval `{approval_id}`"))
+                            .await;
+                    }
+                    Err(e) => self.error(e.to_string()).await,
+                }
+            }
+            ClientMsg::Takeover { task_id, active } => {
+                let done = match require(&self.who, Role::Operator) {
+                    Err(e) => Err(e),
+                    Ok(()) if active => {
+                        self.state
+                            .runner
+                            .take_over(task_id, self.id, &self.who.actor())
+                            .await
+                    }
+                    Ok(()) => {
+                        let force = self.who.role.allows(Role::Admin);
+                        self.state.runner.hand_back(task_id, self.id, force).await
+                    }
+                };
+                if let Err(e) = done {
+                    self.error(e.to_string()).await;
+                }
+            }
+            ClientMsg::Input { task_id, input } => {
+                let now = std::time::Instant::now();
+                if now.duration_since(self.inputs.0) >= std::time::Duration::from_secs(1) {
+                    self.inputs = (now, 0);
+                }
+                self.inputs.1 += 1;
+                if self.inputs.1 > MAX_INPUT_PER_SEC {
+                    // Dropped silently: a flood of mouse moves is not worth an error each.
+                    return;
+                }
+                if let Err(e) = self.state.runner.input(task_id, self.id, &input).await {
+                    self.error(e.to_string()).await;
                 }
             }
         }
@@ -218,6 +290,14 @@ async fn follow(state: AppState, task_id: TaskId, after_seq: u64, out: mpsc::Sen
     }
     for approval in state.approvals.list(task_id) {
         send(ServerMsg::Approval { task_id, approval }).await;
+    }
+    if let Some(by) = state.runner.takeover_holder(task_id) {
+        send(ServerMsg::Takeover {
+            task_id,
+            active: true,
+            by: Some(by),
+        })
+        .await;
     }
 
     let mut frames = ch.frames.subscribe();
@@ -336,6 +416,7 @@ mod tests {
         let store = Store::open_in_memory(dir.join("artifacts")).await.unwrap();
         let hub = Hub::start(store.clone(), dir.join("runs"));
         let approvals = Arc::new(Approvals::default());
+        let config = Arc::new(ServerConfig::new(dir.clone()));
         let runner = Arc::new(Runner::new(
             store.clone(),
             Arc::clone(&hub),
@@ -343,11 +424,11 @@ mod tests {
             Arc::new(Nothing),
             Arc::new(Nothing),
             dir.join("runs"),
-            1,
-            Duration::from_secs(1),
+            Arc::clone(&config),
         ));
         AppState {
-            config: Arc::new(ServerConfig::new(dir)),
+            limits: Arc::new(crate::rate::Limits::new(&config.rate)),
+            config,
             store,
             hub,
             runner,

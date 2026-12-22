@@ -1,0 +1,14 @@
+# Keep the build context small and free of local data and secrets.
+target/
+**/dist/
+rustpilot-data/
+runs/
+artifacts/
+memory/
+spikes/cdp/out/
+.env
+.env.*
+*.pem
+*.key
+*.vault
+.git/

@@ -15,6 +15,8 @@ pub trait Executor: Send {
     /// A number that changes when the active page's content changes (loop detection);
     /// `None` when it cannot be known.
     async fn fingerprint(&self) -> Option<u64>;
+    /// The user drove the browser: element references and cached pages are stale.
+    async fn after_takeover(&mut self) {}
 }
 
 #[async_trait]
@@ -33,5 +35,9 @@ impl Executor for Session {
 
     async fn fingerprint(&self) -> Option<u64> {
         Session::fingerprint(self).await
+    }
+
+    async fn after_takeover(&mut self) {
+        Session::after_takeover(self);
     }
 }

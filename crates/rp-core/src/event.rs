@@ -38,6 +38,23 @@ pub enum TaskEvent {
         step: u32,
         call_id: String,
         approved: bool,
+        /// The user changed the value the action enters.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// Content the agent read looked like instructions aimed at it; the next action that
+    /// changes anything needs approval.
+    InjectionSuspected {
+        step: u32,
+        url: String,
+        reason: String,
+    },
+    /// The user took control of the browser (`true`) or gave it back (`false`).
+    Takeover {
+        step: u32,
+        active: bool,
     },
     ActionExecuted {
         step: u32,

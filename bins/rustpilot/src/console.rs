@@ -4,7 +4,9 @@ use std::io::{BufRead as _, IsTerminal as _, Write as _};
 
 use async_trait::async_trait;
 use rp_agent::EventSink;
-use rp_core::{ApprovalRequest, Approver, EventEnvelope, Human, TaskEvent, TaskStatus};
+use rp_core::{
+    ApprovalAnswer, ApprovalRequest, Approver, EventEnvelope, Human, TaskEvent, TaskStatus,
+};
 use tokio::sync::Mutex;
 
 fn clip(text: &str, max: usize) -> String {
@@ -105,22 +107,47 @@ impl TerminalApprover {
 
 #[async_trait]
 impl Approver for TerminalApprover {
-    async fn approve(&self, req: &ApprovalRequest) -> bool {
+    async fn approve(&self, req: &ApprovalRequest) -> ApprovalAnswer {
         let _guard = self.lock.lock().await;
         eprintln!();
         eprintln!("⚠ Cần phê duyệt ({:?}): {}", req.risk, req.summary);
         eprintln!("  Lý do: {}", req.reason);
         eprintln!("  Trang: {}", req.page_url);
+        if let Some(v) = &req.value {
+            eprintln!("  Giá trị sẽ nhập: {v}");
+        }
         if !std::io::stdin().is_terminal() {
             eprintln!("  Không có terminal để hỏi: từ chối.");
-            return false;
+            return ApprovalAnswer::no();
         }
-        eprint!("  Cho phép? [y/N] ");
+        if req.value.is_some() {
+            eprint!("  Cho phép? [y/N, e = sửa giá trị] ");
+        } else {
+            eprint!("  Cho phép? [y/N] ");
+        }
         let _ = std::io::stderr().flush();
-        matches!(
-            read_line().await.as_deref(),
-            Some("y" | "Y" | "yes" | "có" | "c")
-        )
+        match read_line().await.as_deref() {
+            Some("y" | "Y" | "yes" | "có" | "c") => ApprovalAnswer::yes(),
+            Some("e" | "E") if req.value.is_some() => {
+                eprint!("  Giá trị mới: ");
+                let _ = std::io::stderr().flush();
+                let value = read_line().await.unwrap_or_default();
+                ApprovalAnswer {
+                    approved: true,
+                    value: Some(value),
+                    note: None,
+                }
+            }
+            _ => {
+                eprint!("  Ghi chú cho agent (Enter để bỏ qua): ");
+                let _ = std::io::stderr().flush();
+                ApprovalAnswer {
+                    approved: false,
+                    value: None,
+                    note: read_line().await.filter(|n| !n.is_empty()),
+                }
+            }
+        }
     }
 }
 
