@@ -1,6 +1,7 @@
 # Keep the build context small and free of local data and secrets.
 target/
-**/dist/
+# The web UI build (trunk); a bare `dist/` pattern would also drop source folders named dist.
+crates/rp-web/dist/
 rustpilot-data/
 runs/
 artifacts/
