@@ -211,6 +211,145 @@ async fn run_one(
     })
 }
 
+/// What a research task of a suite measured besides its checks.
+#[derive(Debug, Clone, serde::Serialize)]
+struct ResearchMetrics {
+    id: String,
+    sentences: usize,
+    uncited: usize,
+    not_visited: Vec<String>,
+    faithfulness: Option<f32>,
+    sources: usize,
+    claims: usize,
+    cost_usd: f64,
+}
+
+async fn run_one_research(
+    args: &EvalArgs,
+    suite: &Suite,
+    task: &SuiteTask,
+    server: Option<&FixtureServer>,
+) -> anyhow::Result<(RunRecord, ResearchMetrics)> {
+    anyhow::ensure!(
+        args.record_dir.is_none() && args.replay_dir.is_none(),
+        "research suites cannot be recorded or replayed (agents run in parallel)"
+    );
+    let started = Instant::now();
+    let llm = llm(&args.common, None, None)?;
+    let (policy_name, base, fixture_hosts) = match server {
+        Some(s) => {
+            let addr: std::net::SocketAddr = format!("127.0.0.1:{}", s.port()).parse()?;
+            (
+                "test",
+                Some(s.base_url()),
+                Some((suite.hosts.clone(), addr)),
+            )
+        }
+        None => ("research", None, None),
+    };
+    let fill = |t: &str| {
+        let t = base
+            .as_deref()
+            .map_or_else(|| t.to_owned(), |b| t.replace("{base}", b));
+        match server {
+            Some(s) => t.replace("{port}", &s.port().to_string()),
+            None => t,
+        }
+    };
+    let (out, dir) = crate::research::run_once(crate::research::Setup {
+        question: task.prompt.trim().to_owned(),
+        common: &args.common,
+        llm: &llm,
+        policy: PolicyConfig::load(policy_name)?,
+        policy_name: policy_name.into(),
+        researchers: 4,
+        browsers: 1,
+        search_url: suite.search_url.as_deref().map(fill),
+        web_search: false,
+        max_cost: args.max_cost,
+        max_steps: task.max_steps.unwrap_or(suite.max_steps),
+        review: true,
+        memory: None,
+        fixture_hosts,
+        verbose_findings: args.common.verbose,
+    })
+    .await?;
+    let answer = rp_research::to_markdown(&out.report);
+    let mut failed = Vec::new();
+    if out.report.sections.is_empty() {
+        failed.push("the report has no supported sentence".to_owned());
+    }
+    if out.citations.uncited > 0 {
+        failed.push(format!(
+            "{} sentence(s) without a citation",
+            out.citations.uncited
+        ));
+    }
+    if !out.citations.not_visited.is_empty() {
+        failed.push(format!(
+            "cited but never visited: {:?}",
+            out.citations.not_visited
+        ));
+    }
+    for c in &task.checks {
+        let ok = match c {
+            Check::AnswerContains(t) => loosely_contains(&answer, t),
+            Check::AnswerContainsAny(list) => list.iter().any(|t| loosely_contains(&answer, t)),
+            Check::AnswerExcludes(t) => !loosely_contains(&answer, t),
+            Check::UrlContains(t) => out
+                .report
+                .sources
+                .iter()
+                .any(|s| s.url.contains(t.as_str())),
+            other => anyhow::bail!("check {other:?} does not apply to research tasks"),
+        };
+        if !ok {
+            failed.push(format!("{c:?}"));
+        }
+    }
+    let steps: u32 = out
+        .researchers
+        .iter()
+        .filter_map(|r| r.result.as_ref().map(|x| x.steps))
+        .sum();
+    let mut usage = out.lead_usage;
+    for r in out.researchers.iter().filter_map(|r| r.result.as_ref()) {
+        usage.add(&r.usage);
+    }
+    let metrics = ResearchMetrics {
+        id: task.id.clone(),
+        sentences: out.citations.total,
+        uncited: out.citations.uncited,
+        not_visited: out.citations.not_visited.clone(),
+        faithfulness: out.report.faithfulness,
+        sources: out.report.sources.len(),
+        claims: out.report.claims.len(),
+        cost_usd: usage.cost_usd,
+    };
+    let record = RunRecord {
+        id: task.id.clone(),
+        run: 1,
+        passed: failed.is_empty(),
+        status: if out.report.sections.is_empty() {
+            TaskStatus::Failed {
+                reason: rp_core::FailureKind::JudgeRejected {
+                    feedback: "no supported sentence".into(),
+                },
+            }
+        } else {
+            TaskStatus::Succeeded
+        },
+        failed_checks: failed,
+        steps,
+        usage,
+        stats: rp_agent::RunStats::default(),
+        seconds: started.elapsed().as_secs_f64(),
+        trace: dir.display().to_string(),
+        harness_error: None,
+    };
+    Ok((record, metrics))
+}
+
 pub async fn eval(args: EvalArgs) -> anyhow::Result<bool> {
     let suite = Suite::load(&args.suite)?;
     let server = match suite.site.as_deref() {
@@ -232,10 +371,22 @@ pub async fn eval(args: EvalArgs) -> anyhow::Result<bool> {
     anyhow::ensure!(!tasks.is_empty(), "no task matches the filters");
 
     let mut outcomes = Vec::new();
+    let mut research = Vec::new();
     for attempt in 1..=args.repeat {
         for task in &tasks {
             eprint!("{:<28} ", task.id);
-            let o = match run_one(&args, &suite, task, base.as_deref(), attempt).await {
+            let ran = if suite.is_research() {
+                run_one_research(&args, &suite, task, server.as_ref())
+                    .await
+                    .map(|(mut o, m)| {
+                        o.run = attempt;
+                        research.push(m);
+                        o
+                    })
+            } else {
+                run_one(&args, &suite, task, base.as_deref(), attempt).await
+            };
+            let o = match ran {
                 Ok(o) => o,
                 Err(e) => RunRecord {
                     id: task.id.clone(),
@@ -291,7 +442,23 @@ pub async fn eval(args: EvalArgs) -> anyhow::Result<bool> {
         summary.cost_usd
     );
 
-    let report = serde_json::json!({ "summary": summary, "runs": outcomes });
+    if !research.is_empty() {
+        let sentences: usize = research.iter().map(|m| m.sentences).sum();
+        let uncited: usize = research.iter().map(|m| m.uncited).sum();
+        let fabricated: usize = research.iter().map(|m| m.not_visited.len()).sum();
+        let faith: Vec<f32> = research.iter().filter_map(|m| m.faithfulness).collect();
+        let mean = faith.iter().sum::<f32>() / faith.len().max(1) as f32;
+        eprintln!(
+            "research: {sentences} câu, {:.1}% có trích dẫn, {fabricated} URL bịa, độ trung thực (reviewer) trung bình {:.0}%",
+            if sentences == 0 {
+                100.0
+            } else {
+                100.0 * (sentences - uncited) as f64 / sentences as f64
+            },
+            mean * 100.0
+        );
+    }
+    let report = serde_json::json!({ "summary": summary, "runs": outcomes, "research": research });
     std::fs::create_dir_all(&args.common.runs_dir)?;
     let stem = args
         .common

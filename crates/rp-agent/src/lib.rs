@@ -12,6 +12,7 @@ pub mod planner;
 pub mod prompt;
 pub mod recovery;
 pub mod setup;
+pub mod toolbox;
 pub mod trace;
 
 /// The evaluator under its earlier name.
@@ -23,4 +24,5 @@ pub use evaluator::{AcceptAll, Evidence, Judge, LlmJudge, Verdict};
 pub use executor::Executor;
 pub use find::LlmFinder;
 pub use recovery::RetryPolicy;
+pub use toolbox::{AgentTool, ToolContext, ToolReply};
 pub use trace::{EventSink, Redactor, TraceWriter};

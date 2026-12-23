@@ -374,3 +374,85 @@ proptest! {
         })?;
     }
 }
+
+#[tokio::test]
+async fn research_tasks_keep_their_sub_tasks_findings_and_reports() {
+    use rp_protocol::{FindingView, ReportFormat, TaskKind};
+    let (store, _dir) = store().await;
+    let lead = TaskId::new();
+    store
+        .create_task_of(lead, None, TaskKind::Research, &spec("q"), 1)
+        .await
+        .unwrap();
+    let a = TaskId::new();
+    let b = TaskId::new();
+    for c in [a, b] {
+        store
+            .create_task_of(c, Some(lead), TaskKind::Agent, &spec("sub"), 2)
+            .await
+            .unwrap();
+    }
+
+    // Sub-tasks are not in the task list, but under their parent.
+    let list = store.list_tasks(None, None, None, 50).await.unwrap();
+    assert_eq!(list.tasks.len(), 1);
+    assert_eq!(list.tasks[0].kind, TaskKind::Research);
+    assert_eq!(list.tasks[0].parent_id, None);
+    let children = store.children(lead).await.unwrap();
+    assert_eq!(
+        children.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![a, b]
+    );
+    assert!(children.iter().all(|t| t.parent_id == Some(lead)));
+
+    let finding = |n: u32| FindingView {
+        n,
+        claim: format!("claim {n}"),
+        evidence_quote: "a quote from the page".into(),
+        source_url: "https://example.org/a".into(),
+        source_title: "A".into(),
+        retrieved_at: 1_798_000_000,
+        confidence: 0.8,
+        subquestion: "s".into(),
+        agent: "researcher-1".into(),
+    };
+    store.add_finding(lead, &finding(2)).await.unwrap();
+    store.add_finding(lead, &finding(1)).await.unwrap();
+    // The same number again changes nothing.
+    let mut again = finding(1);
+    again.claim = "other".into();
+    store.add_finding(lead, &again).await.unwrap();
+    let got = store.findings(lead).await.unwrap();
+    assert_eq!(got, vec![finding(1), finding(2)]);
+    assert!(store.findings(a).await.unwrap().is_empty());
+
+    assert!(
+        store
+            .report(lead, ReportFormat::Md)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .put_report(lead, ReportFormat::Md, "# old")
+        .await
+        .unwrap();
+    store
+        .put_report(lead, ReportFormat::Md, "# Report")
+        .await
+        .unwrap();
+    store
+        .put_report(lead, ReportFormat::Csv, "claim,source")
+        .await
+        .unwrap();
+    let md = store.report(lead, ReportFormat::Md).await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&md.path).unwrap(), "# Report");
+    assert!(md.mime.starts_with("text/markdown"));
+    assert!(
+        store
+            .report(lead, ReportFormat::Json)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

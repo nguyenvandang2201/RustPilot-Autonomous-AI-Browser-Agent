@@ -1,0 +1,9 @@
+---
+source: crates/rp-research/tests/report.rs
+expression: to_csv(&report)
+---
+claim_id,claim,confidence,disputed,source_number,source_url,source_title,quote,retrieved_at
+C1,"Lanh Hải có dân số 2,4 triệu người (2025)",0.91,true,1,"https://thongke.gov.vn/lanh-hai","Niên giám thống kê Lanh Hải","Theo điều tra năm 2025, dân số của thành phố là 2,4 triệu người",2026-12-23T04:26:40Z
+C1,"Lanh Hải có dân số 2,4 triệu người (2025)",0.91,true,2,"https://wiki.example.org/Lanh_Hai","Lanh Hải – Bách khoa","dân số 2,4 triệu người (2025)",2026-12-23T04:26:40Z
+C2,"Cảng Lanh Hải đón 14 triệu tấn hàng mỗi năm",0.60,false,2,"https://wiki.example.org/Lanh_Hai","Lanh Hải – Bách khoa","'=cảng đón 14 triệu tấn hàng mỗi năm",2026-12-23T04:26:40Z
+C3,"Dân số Lanh Hải là 3,1 triệu người",0.27,true,3,"http://blog.example.com/lanh","Blog | du lịch <Lanh Hải>","thành phố hơn 3,1 triệu người",2026-12-23T04:26:40Z

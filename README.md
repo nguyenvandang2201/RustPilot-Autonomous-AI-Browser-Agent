@@ -2,7 +2,7 @@
 
 Agent điều khiển trình duyệt bằng AI, viết bằng Rust. Bạn mô tả việc cần làm bằng lời, RustPilot mở một cửa sổ Chrome riêng, tự đọc trang, bấm, gõ, rồi trả lời.
 
-Dự án đang ở Phase 4. RustPilot có dòng lệnh và giao diện web, chạy một agent cho mỗi task. Agent lập kế hoạch, tự kiểm tra câu trả lời, phục hồi lỗi, nhìn ảnh chụp màn hình và ghi nhớ theo từng trang web. Phase 4 bổ sung các lớp bảo vệ:
+Dự án đang ở Phase 5. RustPilot có dòng lệnh và giao diện web. Agent lập kế hoạch, tự kiểm tra câu trả lời, phục hồi lỗi, nhìn ảnh chụp màn hình và ghi nhớ theo từng trang web. Phase 5 thêm **chế độ research**: nhiều agent đọc nhiều nguồn song song rồi viết một báo cáo mà câu nào cũng có trích dẫn (xem [Research nhiều nguồn](#research-nhiều-nguồn)). Từ Phase 4 có các lớp bảo vệ:
 
 - người duyệt các thao tác hệ trọng;
 - người dùng cầm lái trình duyệt khi cần;
@@ -104,6 +104,30 @@ rustpilot serve --vault rustpilot-data/secrets.vault  # run cũng có --vault
 ```
 
 Kho được mã hoá bằng ChaCha20-Poly1305, khoá suy ra từ passphrase bằng Argon2id.
+
+## Research nhiều nguồn
+
+```sh
+cargo run --release -p rustpilot -- research "Dân số và diện tích của Đà Nẵng năm 2025?" --format md
+```
+
+RustPilot tách câu hỏi thành tối đa 4 câu hỏi con. Mỗi câu hỏi con giao cho một "researcher" chạy song song, mỗi researcher có trình duyệt riêng. Researcher tìm kiếm, đọc trang và ghi lại từng dữ kiện kèm **câu trích nguyên văn từ trang đã mở**; dữ kiện có câu trích không nằm trên trang thì bị từ chối. Sau đó RustPilot gộp các dữ kiện trùng nhau, đánh dấu chỗ các nguồn mâu thuẫn, xếp hạng độ tin cậy, rồi viết báo cáo. Mỗi câu của báo cáo trích dẫn `[n]`, và mọi URL được trích dẫn đều phải nằm trong lịch sử truy cập của lần chạy. Báo cáo ghi vào `runs/<mã>/report.{md,json,csv}`.
+
+| Tuỳ chọn | Ý nghĩa |
+|---|---|
+| `--researchers <n>` | Số researcher chạy cùng lúc (1–8, mặc định 4) |
+| `--search-url <url có {q}>` | Trang tìm kiếm (mặc định DuckDuckGo HTML) |
+| `--web-search` | Dùng thêm công cụ web search phía server của Claude |
+| `--max-cost`, `--max-steps` | Ngân sách **cho cả cây task** (lead và mọi researcher) |
+| `--format md\|json\|csv`, `--out <file>` | Định dạng in ra và file ghi thêm |
+| `--no-review` | Bỏ bước model kiểm tra từng câu của báo cáo với nguồn |
+| `--semantic-dir <thư mục>`, `--embedder hash\|e5` | Bộ nhớ ngữ nghĩa: dữ kiện của các lần research trước được nhớ lại cho câu hỏi gần giống. `e5` (multilingual-e5-small) cần build với `--features fastembed` |
+
+Researcher chỉ đọc: thao tác nào cần duyệt đều bị từ chối. RustPilot tuân thủ `robots.txt` và giới hạn tốc độ theo tên miền. Researcher không được nới policy của task cha, cả cây task có ngân sách cứng, và độ sâu tối đa là 2: researcher có thể giao việc cho sub-agent bằng `spawn_subagent`, nhưng sub-agent đó không được giao việc tiếp nữa.
+
+Trên giao diện web, chọn **Research** trong form New task. Trang của task hiện danh sách researcher (mỗi researcher là một task con, xem được từng bước), bảng dữ kiện cập nhật trực tiếp kèm câu trích và nguồn, và các nút tải báo cáo MD/JSON/CSV. API: `POST /api/v1/tasks` với `"mode": "research"`, `GET /api/v1/tasks/{id}/children`, `GET /api/v1/tasks/{id}/findings`, `GET /api/v1/tasks/{id}/report/{md|json|csv}`.
+
+Bộ 20 câu hỏi có đáp án tham chiếu trên site mẫu: `rustpilot eval --suite tests/suites/research-20.yaml` (gọi model thật). Báo cáo eval có thêm tỷ lệ câu có trích dẫn, số URL bịa và độ trung thực.
 
 ### Chạy trong Docker
 

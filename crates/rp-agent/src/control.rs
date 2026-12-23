@@ -1,5 +1,7 @@
 //! Pause, resume, take over and cancel a running task from outside the agent loop.
 
+use std::sync::Arc;
+
 use tokio::sync::watch;
 
 /// What the user wants the task to do.
@@ -96,6 +98,32 @@ impl TaskControl {
         self.state.send_replace(ControlState::Cancel);
     }
 
+    /// A control for a sub-task: cancelling this task cancels the sub-task too (within one
+    /// scheduler tick), while a pause or a takeover of this task does not carry over.
+    #[must_use]
+    pub fn child(self: &Arc<Self>) -> Arc<TaskControl> {
+        let child = Arc::new(TaskControl::new());
+        if self.state() == ControlState::Cancel {
+            child.cancel();
+            return child;
+        }
+        let parent = Arc::clone(self);
+        let weak = Arc::downgrade(&child);
+        let mut own = child.state.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = parent.cancelled() => {
+                    if let Some(c) = weak.upgrade() {
+                        c.cancel();
+                    }
+                }
+                // The sub-task was cancelled or is gone.
+                _ = own.wait_for(|s| *s == ControlState::Cancel) => {}
+            }
+        });
+        child
+    }
+
     /// Resolves once the task is cancelled.
     pub async fn cancelled(&self) {
         let mut rx = self.state.subscribe();
@@ -119,7 +147,6 @@ impl TaskControl {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
@@ -143,6 +170,33 @@ mod tests {
         assert!(!c.resume(), "a cancelled task stays cancelled");
         assert!(!c.pause());
         c.cancelled().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_task_cancels_its_children_and_grandchildren() {
+        let root = Arc::new(TaskControl::new());
+        let child = root.child();
+        let grandchild = child.child();
+        let other = root.child();
+        root.pause();
+        assert_eq!(
+            child.state(),
+            ControlState::Run,
+            "a pause does not carry over"
+        );
+        other.cancel();
+        assert_eq!(
+            root.state(),
+            ControlState::Pause,
+            "a child does not cancel its parent"
+        );
+        root.cancel();
+        tokio::time::timeout(Duration::from_secs(1), grandchild.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(child.state(), ControlState::Cancel);
+        let late = root.child();
+        assert_eq!(late.state(), ControlState::Cancel);
     }
 
     #[tokio::test]

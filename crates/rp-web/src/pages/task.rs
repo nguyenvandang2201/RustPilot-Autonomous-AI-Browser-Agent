@@ -5,12 +5,12 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::use_params_map;
 use rp_core::TaskId;
 use rp_protocol::{
-    ClientMsg, ControlAction, Highlight, PendingApproval, Role, ServerMsg, StepView, TaskState,
-    TaskSummary, apply_event,
+    ClientMsg, ControlAction, FindingView, Highlight, PendingApproval, Role, ServerMsg, StepView,
+    TaskKind, TaskState, TaskSummary, apply_event,
 };
 
 use crate::components::{
-    ApprovalCard, LiveView, ScreenshotView, StateBadge, Timeline, clock, now_ms,
+    ApprovalCard, LiveView, ResearchPanel, ScreenshotView, StateBadge, Timeline, clock, now_ms,
 };
 use crate::socket::{self, Incoming};
 use crate::{api, auth, view};
@@ -56,6 +56,7 @@ fn TaskView(id: TaskId) -> impl IntoView {
     let selected = RwSignal::new(None::<u32>);
     let error = RwSignal::new(None::<String>);
     let missing = RwSignal::new(false);
+    let findings = RwSignal::new(Vec::<FindingView>::new());
     // Who drives the browser instead of the agent, if anyone.
     let taken_by = RwSignal::new(None::<String>);
     let session = auth::session();
@@ -114,6 +115,11 @@ fn TaskView(id: TaskId) -> impl IntoView {
             Incoming::Msg(ServerMsg::Takeover { active, by, .. }) => {
                 taken_by.try_set(if *active { by.clone() } else { None });
             }
+            Incoming::Msg(ServerMsg::Finding { finding, .. }) => {
+                findings.try_update(|f| {
+                    crate::components::merge_findings(f, [finding.clone()]);
+                });
+            }
             Incoming::Msg(_) => {}
         }),
     );
@@ -155,6 +161,10 @@ fn TaskView(id: TaskId) -> impl IntoView {
 
     let state = move || summary.with(|s| s.as_ref().map(|s| s.state));
     let active = move || state().is_some_and(view::is_active);
+    let research =
+        move || summary.with(|s| s.as_ref().is_some_and(|t| t.kind == TaskKind::Research));
+    let parent = move || summary.with(|s| s.as_ref().and_then(|t| t.parent_id));
+    let finished = Signal::derive(move || state().is_some_and(TaskState::is_final));
     let act = move |action: ControlAction| {
         spawn_local(async move {
             if let Err(e) = api::control(id, action).await {
@@ -273,6 +283,15 @@ fn TaskView(id: TaskId) -> impl IntoView {
                             })
                     }}
                     {move || start_url.get().map(|u| view! { " · starts at " <code>{u}</code> })}
+                    {move || {
+                        parent()
+                            .map(|p| {
+                                view! {
+                                    " · sub-task of "
+                                    <a href=format!("/tasks/{p}")>"a research task"</a>
+                                }
+                            })
+                    }}
                 </p>
                 {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
                 {move || {
@@ -304,7 +323,13 @@ fn TaskView(id: TaskId) -> impl IntoView {
                                     Some(
                                         view! {
                                             <div class="result ok">
-                                                <strong>"Answer"</strong>
+                                                <strong>
+                                                    {if t.kind == TaskKind::Research {
+                                                        "Report"
+                                                    } else {
+                                                        "Answer"
+                                                    }}
+                                                </strong>
                                                 <p>{t.answer.clone().unwrap_or_default()}</p>
                                             </div>
                                         }
@@ -338,6 +363,14 @@ fn TaskView(id: TaskId) -> impl IntoView {
                 }}
                 <div class="task-body">
                     <div class="left">
+                        <Show
+                            when=move || !research()
+                            fallback=move || {
+                                view! {
+                                    <ResearchPanel id=id findings=findings finished=finished />
+                                }
+                            }
+                        >
                         <div class="screen-head">
                             <span>
                                 {move || match shown_step() {
@@ -377,6 +410,7 @@ fn TaskView(id: TaskId) -> impl IntoView {
                             }
                             None => view! { <div class="screen placeholder">"—"</div> }.into_any(),
                         }}
+                        </Show>
                     </div>
                     <div class="right">
                         <h2>"Timeline"</h2>

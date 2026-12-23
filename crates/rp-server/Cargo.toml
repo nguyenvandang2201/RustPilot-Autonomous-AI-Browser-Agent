@@ -13,8 +13,10 @@ rp-browser.workspace = true
 rp-core.workspace = true
 rp-llm.workspace = true
 rp-memory.workspace = true
+rp-orchestrator.workspace = true
 rp-policy.workspace = true
 rp-protocol = { workspace = true, features = ["openapi"] }
+rp-research.workspace = true
 rp-store.workspace = true
 argon2.workspace = true
 async-trait.workspace = true

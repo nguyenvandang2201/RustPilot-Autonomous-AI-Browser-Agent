@@ -1,0 +1,3 @@
+# Fixture sites: research must not open /research/private/.
+User-agent: *
+Disallow: /research/private/

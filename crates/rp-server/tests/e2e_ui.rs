@@ -679,3 +679,159 @@ async fn an_operator_signs_in_and_answers_an_approval() {
     viewer.close().await;
     s.stop().await;
 }
+
+/// Research on the fixture site: researchers read a page each and record what it says.
+struct ResearchModel {
+    stats: String,
+    port: String,
+}
+
+impl LlmSource for ResearchModel {
+    fn choose(&self, _profile: &str) -> Result<LlmChoice, String> {
+        let (stats, port) = (self.stats.clone(), self.port.clone());
+        let researcher = |url: &str, claim: &str, quote: &str| -> Vec<Step> {
+            vec![
+                fixed(calls(vec![("navigate", json!({ "url": url }))])),
+                fixed(calls(vec![("get_page_text", json!({}))])),
+                fixed(calls(vec![(
+                    "record_finding",
+                    json!({"claim": claim, "evidence_quote": quote, "confidence": 0.9}),
+                )])),
+                fixed(answer("Done.")),
+            ]
+        };
+        let route = move |setup: &rp_llm::SessionSetup| {
+            if setup.task.contains("sub-question: Dân số") {
+                researcher(
+                    &stats,
+                    "Lanh Hải có 2,4 triệu dân (2025)",
+                    "dân số của thành phố là 2,4 triệu người",
+                )
+            } else if setup.task.contains("sub-question: Cảng") {
+                researcher(
+                    &port,
+                    "Cảng Lanh Hải đón 14 triệu tấn hàng mỗi năm",
+                    "Cảng Lanh Hải đón 14 triệu tấn hàng mỗi năm",
+                )
+            } else {
+                vec![fixed(answer("Nothing to do."))]
+            }
+        };
+        let answers = |r: &rp_llm::StructuredRequest| -> Option<Value> {
+            let props = &r.schema["properties"];
+            if props.get("subquestions").is_some() {
+                Some(json!({"subquestions": [
+                    {"question": "Dân số", "keywords": ["dân số"], "source_kind": "official statistics"},
+                    {"question": "Cảng", "keywords": ["cảng"], "source_kind": "any"}
+                ]}))
+            } else if props.get("sections").is_some() {
+                Some(json!({"sections": [{"heading": "Trả lời", "sentences": [
+                    {"text": "Lanh Hải có 2,4 triệu dân và cảng đón 14 triệu tấn hàng mỗi năm.", "claims": [1, 2]}
+                ]}]}))
+            } else {
+                None
+            }
+        };
+        Ok(LlmChoice {
+            provider: Arc::new(rp_testkit::RoutedProvider::new(route).with_answers(answers)),
+            actor: ModelSettings {
+                model: "scripted".into(),
+                effort: Some("low".into()),
+                max_tokens: 1000,
+            },
+            judge: None,
+            features: Default::default(),
+            options: Default::default(),
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Chrome (RP_CHROME_PATH) and the built UI (trunk build)"]
+async fn the_ui_shows_a_research_tree_its_findings_and_the_report() {
+    let dir = TempDir::new();
+    let site = FixtureServer::start(fixtures_dir()).await.unwrap();
+    let mut config = ServerConfig::new(dir.path().to_path_buf());
+    config.web_dir = Some(web_dist());
+    config.auth = AuthConfig::disabled();
+    config.policy_profiles.push("test".into());
+    config.research.search_url = None;
+    // The fixture site has a robots.txt; the pages read here are allowed.
+    config.research.obey_robots = true;
+    let server = Server::start(
+        config,
+        Arc::new(ResearchModel {
+            stats: site.url("research/stats.html"),
+            port: site.url("research/port.html"),
+        }),
+        Arc::new(ChromeSource::new(chrome())),
+    )
+    .await
+    .unwrap();
+    let app = server.router();
+    let s = listen(TestServer { server, app }).await;
+    let base = format!("http://{}", s.addr);
+
+    let (_, task) = call(
+        &s.app,
+        Method::POST,
+        "/api/v1/tasks",
+        Some(json!({
+            "prompt": "Lanh Hải có bao nhiêu dân và cảng lớn đến đâu?",
+            "mode": "research",
+            "researchers": 2,
+            "policy_profile": "test",
+        })),
+    )
+    .await;
+    let id = task["id"].as_str().unwrap().to_owned();
+    let mut viewer = Viewer::open(dir.path()).await;
+    viewer.goto(&format!("{base}/tasks/{id}")).await;
+
+    let findings = viewer
+        .wait_text("table.findings", "both findings", |t| {
+            t.contains("2,4 triệu dân") && t.contains("14 triệu tấn")
+        })
+        .await;
+    assert!(findings.contains("research/stats.html"), "{findings}");
+    assert!(findings.contains("researcher-"), "{findings}");
+    let done = wait_state(&s.app, &id, "succeeded").await;
+    assert!(done["answer"].as_str().unwrap().contains("[1]"), "{done}");
+    viewer
+        .wait_text(".research .exports", "the report links", |t| {
+            t.contains("MD") && t.contains("JSON") && t.contains("CSV")
+        })
+        .await;
+    let rows = viewer
+        .wait_text(".research ul.task-list", "two finished researchers", |t| {
+            t.matches("Succeeded").count() == 2
+        })
+        .await;
+    assert!(
+        rows.contains("Your sub-question") || rows.contains("Research question"),
+        "{rows}"
+    );
+    viewer.shot("research").await;
+
+    // A researcher's page says whose sub-task it is.
+    let (_, children) = call(
+        &s.app,
+        Method::GET,
+        &format!("/api/v1/tasks/{id}/children"),
+        None,
+    )
+    .await;
+    let child = children["tasks"][0]["id"].as_str().unwrap().to_owned();
+    viewer.goto(&format!("{base}/tasks/{child}")).await;
+    viewer
+        .wait_text(".task-meta", "the parent link", |t| {
+            t.contains("sub-task of a research task")
+        })
+        .await;
+    // The dashboard lists the lead only.
+    let (_, list) = call(&s.app, Method::GET, "/api/v1/tasks", None).await;
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
+
+    viewer.close().await;
+    s.stop().await;
+}

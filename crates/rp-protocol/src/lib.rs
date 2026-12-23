@@ -8,9 +8,10 @@ mod steps;
 mod ws;
 
 pub use api::{
-    ActionView, ApprovalDecision, AuditEntry, AuditPage, CreateTask, CreateToken, EventPage,
-    Health, InboxItem, Login, Me, PendingApproval, Role, StepView, TaskDetail, TaskList, TaskState,
-    TaskSummary, TokenInfo,
+    ActionView, ApprovalDecision, AuditEntry, AuditPage, ChildList, CreateTask, CreateToken,
+    EventPage, FindingList, FindingView, Health, InboxItem, Login, Me, PendingApproval,
+    ReportFormat, Role, StepView, TaskDetail, TaskKind, TaskList, TaskState, TaskSummary,
+    TokenInfo,
 };
 pub use rp_core::{
     EventEnvelope, FailureKind, PointerButton, RiskLevel, TaskEvent, TaskId, TaskSpec, TaskStatus,

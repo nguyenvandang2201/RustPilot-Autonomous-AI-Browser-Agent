@@ -70,6 +70,35 @@ impl TaskState {
     }
 }
 
+/// What a task does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    /// One agent with one browser.
+    #[default]
+    Agent,
+    /// A research lead: plans, runs researchers as sub-tasks and writes a cited report.
+    Research,
+}
+
+impl TaskKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Research => "research",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Agent, Self::Research]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
 /// `POST /tasks`. Missing limits come from the server's policy profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -88,6 +117,12 @@ pub struct CreateTask {
     pub model_profile: Option<String>,
     #[serde(default)]
     pub policy_profile: Option<String>,
+    /// `research`: the prompt is a question, answered by a report with citations.
+    #[serde(default)]
+    pub mode: Option<TaskKind>,
+    /// Research only: how many researchers run at once (1–8, 4 by default).
+    #[serde(default)]
+    pub researchers: Option<u32>,
 }
 
 /// One task in a list.
@@ -96,6 +131,12 @@ pub struct CreateTask {
 pub struct TaskSummary {
     #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub id: TaskId,
+    /// The task that started this one (research sub-tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    pub parent_id: Option<TaskId>,
+    #[serde(default)]
+    pub kind: TaskKind,
     pub prompt: String,
     pub state: TaskState,
     /// Milliseconds since the Unix epoch.
@@ -332,6 +373,78 @@ pub struct EventPage {
     pub events: Vec<EventEnvelope>,
     /// Pass as `after_seq` for more; `None` when there is nothing after this page.
     pub next_after_seq: Option<u64>,
+}
+
+/// One fact a researcher recorded, with the quote that supports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FindingView {
+    /// Number in the task, from 1.
+    pub n: u32,
+    pub claim: String,
+    pub evidence_quote: String,
+    pub source_url: String,
+    #[serde(default)]
+    pub source_title: String,
+    /// Seconds since the Unix epoch.
+    pub retrieved_at: u64,
+    pub confidence: f64,
+    #[serde(default)]
+    pub subquestion: String,
+    /// The researcher that recorded it, e.g. `researcher-2`.
+    #[serde(default)]
+    pub agent: String,
+}
+
+/// `GET /tasks/{id}/findings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FindingList {
+    pub findings: Vec<FindingView>,
+}
+
+/// `GET /tasks/{id}/children`: oldest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ChildList {
+    pub tasks: Vec<TaskSummary>,
+}
+
+/// Formats of `GET /tasks/{id}/report/{format}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReportFormat {
+    Md,
+    Json,
+    Csv,
+}
+
+impl ReportFormat {
+    pub const ALL: [Self; 3] = [Self::Md, Self::Json, Self::Csv];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Md => "md",
+            Self::Json => "json",
+            Self::Csv => "csv",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.as_str() == s)
+    }
+
+    #[must_use]
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Md => "text/markdown; charset=utf-8",
+            Self::Json => "application/json",
+            Self::Csv => "text/csv; charset=utf-8",
+        }
+    }
 }
 
 /// `GET /health`.

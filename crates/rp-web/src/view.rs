@@ -150,8 +150,12 @@ pub fn input_summary(input: &Value) -> String {
     }
 }
 
-/// Puts `task` in a list ordered newest first, replacing its older copy.
+/// Puts `task` in a list ordered newest first, replacing its older copy. Sub-tasks are
+/// left out: they are shown on their parent's page.
 pub fn upsert(list: &mut Vec<TaskSummary>, task: TaskSummary) {
+    if task.parent_id.is_some() {
+        return;
+    }
     if let Some(old) = list.iter_mut().find(|t| t.id == task.id) {
         *old = task;
         return;
@@ -161,6 +165,47 @@ pub fn upsert(list: &mut Vec<TaskSummary>, task: TaskSummary) {
         .position(|t| t.created_ms < task.created_ms)
         .unwrap_or(list.len());
     list.insert(at, task);
+}
+
+/// Puts a sub-task of the page's task in a list ordered oldest first, replacing its older
+/// copy; tasks of other parents are left out.
+pub fn upsert_child(list: &mut Vec<TaskSummary>, parent: rp_core::TaskId, task: TaskSummary) {
+    if task.parent_id != Some(parent) {
+        return;
+    }
+    if let Some(old) = list.iter_mut().find(|t| t.id == task.id) {
+        *old = task;
+        return;
+    }
+    let at = list
+        .iter()
+        .position(|t| t.id > task.id)
+        .unwrap_or(list.len());
+    list.insert(at, task);
+}
+
+/// A confidence from 0 to 1 as a percentage.
+#[must_use]
+pub fn fmt_confidence(c: f64) -> String {
+    format!("{:.0}%", (c.clamp(0.0, 1.0) * 100.0).round())
+}
+
+/// Whether a URL may be a link: only web pages (never `javascript:` and the like).
+#[must_use]
+pub fn is_web_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// A source URL as a short label: its host and the start of its path.
+#[must_use]
+pub fn source_label(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    short(rest.trim_end_matches('/'), 48)
 }
 
 /// The socket address for a page served from `protocol` (`http:`) and `host`.
@@ -241,6 +286,8 @@ mod tests {
     fn task(created_ms: u64) -> TaskSummary {
         TaskSummary {
             id: TaskId::new(),
+            parent_id: None,
+            kind: rp_protocol::TaskKind::Agent,
             prompt: "p".into(),
             state: TaskState::Queued,
             created_ms,
@@ -370,5 +417,45 @@ mod tests {
         assert_eq!(parse_optional::<u32>("12", "steps"), Ok(Some(12)));
         assert!(parse_optional::<u32>("x", "steps").is_err());
         assert!(failure_text(&FailureKind::Cancelled).contains("cancelled"));
+    }
+
+    #[test]
+    fn sub_tasks_stay_out_of_the_task_list_and_go_under_their_parent() {
+        let parent = task(1);
+        let mut list = vec![parent.clone()];
+        let mut child = task(2);
+        child.parent_id = Some(parent.id);
+        upsert(&mut list, child.clone());
+        assert_eq!(list.len(), 1);
+
+        let mut children = Vec::new();
+        let mut second = task(3);
+        second.parent_id = Some(parent.id);
+        upsert_child(&mut children, parent.id, second.clone());
+        upsert_child(&mut children, parent.id, child.clone());
+        // Oldest (smallest id) first.
+        assert_eq!(
+            children.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![child.id, second.id]
+        );
+        child.steps = 7;
+        upsert_child(&mut children, parent.id, child.clone());
+        assert_eq!(children[0].steps, 7);
+        upsert_child(&mut children, parent.id, task(4));
+        assert_eq!(children.len(), 2);
+    }
+
+    #[test]
+    fn findings_are_labelled_shortly() {
+        assert_eq!(fmt_confidence(0.904), "90%");
+        assert_eq!(fmt_confidence(1.7), "100%");
+        assert_eq!(
+            source_label("https://www.stats.test/lanh/"),
+            "stats.test/lanh"
+        );
+        assert_eq!(source_label("http://a.test"), "a.test");
+        assert!(is_web_url("https://a.test/x"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url("data:text/html,x"));
     }
 }

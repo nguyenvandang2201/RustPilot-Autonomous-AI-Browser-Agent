@@ -130,6 +130,7 @@ async fn a_session_follows_the_contract() {
             task: "Buy a shirt.".into(),
             tools: vec![tools::ask_human()],
             settings: settings(),
+            web_search: None,
             context: Default::default(),
         })
         .unwrap();
@@ -265,6 +266,7 @@ async fn notes_after_the_models_turn_go_in_a_user_message() {
             task: "t".into(),
             tools: vec![],
             settings: settings(),
+            web_search: None,
             context: Default::default(),
         })
         .unwrap();
@@ -279,6 +281,53 @@ async fn notes_after_the_models_turn_go_in_a_user_message() {
         last["content"]
             .to_string()
             .contains("[RustPilot] The judge says")
+    );
+}
+
+#[tokio::test]
+async fn web_search_is_offered_only_when_turned_on() {
+    let mock = MockHttpClient::new();
+    for _ in 0..2 {
+        mock.push_events(events(&BetaMessage::mock("ok"), usage(10, 5, 0, 0)));
+    }
+    let provider = ClaudeProvider::with_client(mock.client(), pricing());
+    for web_search in [
+        None,
+        Some(rp_llm::WebSearch {
+            max_uses: 3,
+            allowed_domains: vec!["gso.gov.vn".into()],
+            blocked_domains: vec!["ignored.test".into()],
+        }),
+    ] {
+        let mut session = provider
+            .start(SessionSetup {
+                system: "s".into(),
+                task: "t".into(),
+                tools: vec![],
+                settings: settings(),
+                web_search,
+                context: Default::default(),
+            })
+            .unwrap();
+        session.next_turn().await.unwrap();
+    }
+    let requests = mock.requests();
+    let search = |i: usize| {
+        requests[i].json()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["type"] == "web_search_20260318")
+            .cloned()
+    };
+    assert!(search(0).is_none());
+    let tool = search(1).unwrap();
+    assert_eq!(tool["name"], "web_search");
+    assert_eq!(tool["max_uses"], 3);
+    assert_eq!(tool["allowed_domains"], json!(["gso.gov.vn"]));
+    assert!(
+        tool.get("blocked_domains")
+            .is_none_or(serde_json::Value::is_null)
     );
 }
 
@@ -351,6 +400,7 @@ async fn context_management_is_requested_and_compaction_blocks_are_kept() {
             task: "t".into(),
             tools: vec![],
             settings: settings(),
+            web_search: None,
             context: ContextPolicy {
                 clear_tool_uses: Some(ClearToolUses {
                     trigger_tokens: 80_000,
@@ -404,6 +454,7 @@ async fn sessions_without_a_policy_send_no_context_management() {
             task: "t".into(),
             tools: vec![],
             settings: settings(),
+            web_search: None,
             context: ContextPolicy::default(),
         })
         .unwrap();
@@ -437,6 +488,7 @@ async fn overload_and_rate_limits_are_retryable_and_leave_the_history_unchanged(
             task: "t".into(),
             tools: vec![],
             settings: settings(),
+            web_search: None,
             context: ContextPolicy::default(),
         })
         .unwrap();
@@ -513,6 +565,7 @@ async fn real_http_errors_from_the_api_are_classified() {
             task: "t".into(),
             tools: vec![],
             settings: settings(),
+            web_search: None,
             context: ContextPolicy::default(),
         })
         .unwrap();

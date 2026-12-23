@@ -176,6 +176,31 @@ pub async fn decide(id: TaskId, approval: &str, decision: &ApprovalDecision) -> 
     done(req.send().await).await
 }
 
+pub async fn children(id: TaskId) -> Result<Vec<TaskSummary>, String> {
+    read::<rp_protocol::ChildList>(
+        Request::get(&format!("{API_PREFIX}/tasks/{id}/children"))
+            .send()
+            .await,
+    )
+    .await
+    .map(|l| l.tasks)
+}
+
+pub async fn findings(id: TaskId) -> Result<Vec<rp_protocol::FindingView>, String> {
+    read::<rp_protocol::FindingList>(
+        Request::get(&format!("{API_PREFIX}/tasks/{id}/findings"))
+            .send()
+            .await,
+    )
+    .await
+    .map(|l| l.findings)
+}
+
+/// The address of a research task's report, as a download.
+pub fn report_url(id: TaskId, format: rp_protocol::ReportFormat) -> String {
+    format!("{API_PREFIX}/tasks/{id}/report/{}", format.as_str())
+}
+
 /// The address of a step's screenshot.
 pub fn screenshot_url(id: TaskId, step: u32) -> String {
     format!("{API_PREFIX}/tasks/{id}/steps/{step}/screenshot")

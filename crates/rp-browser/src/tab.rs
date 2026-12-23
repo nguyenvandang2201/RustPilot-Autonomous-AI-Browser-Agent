@@ -56,6 +56,31 @@ impl Inflight {
     }
 }
 
+/// Pages visited remembered per session.
+const MAX_VISITED: usize = 5000;
+
+/// The pages the tabs of a session went to (main frames only).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Visited(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Visited {
+    pub fn push(&self, url: &str) {
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        if let Ok(mut v) = self.0.lock()
+            && v.last().is_none_or(|last| last != url)
+            && v.len() < MAX_VISITED
+        {
+            v.push(url.to_owned());
+        }
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
 /// State shared with the tab's listener tasks.
 #[derive(Default)]
 pub(crate) struct TabWatch {
@@ -132,6 +157,7 @@ impl Tab {
         page: Page,
         viewport: (u32, u32),
         guard: Option<&std::sync::Arc<crate::fetch_guard::FetchGuard>>,
+        visited: Visited,
     ) -> Result<Self, BrowserError> {
         page.execute(SetDeviceMetricsOverrideParams::new(
             i64::from(viewport.0),
@@ -189,6 +215,7 @@ impl Tab {
             while let Some(ev) = navigated.next().await {
                 if ev.frame.parent_id.is_none() {
                     w.navigations.fetch_add(1, Ordering::SeqCst);
+                    visited.push(&ev.frame.url);
                     // Requests of the old document never finish.
                     if let Ok(mut s) = w.inflight.lock() {
                         s.open.clear();

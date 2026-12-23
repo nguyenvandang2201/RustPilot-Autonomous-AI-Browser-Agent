@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,8 +18,10 @@ use rp_browser::{
 use rp_core::{EventEnvelope, FailureKind, Limits, TaskEvent, TaskId, TaskSpec, UserInput};
 use rp_llm::{LlmConfig, LlmProvider, ModelSettings, ProviderKind};
 use rp_memory::HintStore;
+use rp_orchestrator::supervisor::Supervisor;
+use rp_orchestrator::{JobOutput, RobotsSource};
 use rp_policy::{PolicyConfig, RulePolicy};
-use rp_protocol::{CreateTask, Highlight, ServerMsg, TaskSummary, encode_frame};
+use rp_protocol::{CreateTask, Highlight, ServerMsg, TaskKind, TaskSummary, encode_frame};
 use rp_store::Store;
 use tokio::sync::Semaphore;
 
@@ -155,7 +157,7 @@ impl BrowserSource for ChromeSource {
 }
 
 /// Sends a run's events to the hub (and from there to the store and the UI).
-struct HubSink(Arc<Hub>);
+pub(crate) struct HubSink(pub(crate) Arc<Hub>);
 
 impl EventSink for HubSink {
     fn emit(&self, event: &EventEnvelope) {
@@ -164,7 +166,7 @@ impl EventSink for HubSink {
 }
 
 /// Records what the agent saw that matters for security in the audit log.
-struct AuditSink(Store);
+pub(crate) struct AuditSink(pub(crate) Store);
 
 impl EventSink for AuditSink {
     fn emit(&self, env: &EventEnvelope) {
@@ -204,8 +206,17 @@ pub(crate) struct Runner {
     slots: Arc<Semaphore>,
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
     takeovers: Mutex<HashMap<TaskId, Takeover>>,
+    /// Research trees, started on first use.
+    supervisor: OnceLock<Supervisor<JobOutput>>,
+    robots: OnceLock<Option<Arc<dyn RobotsSource>>>,
     pub queued: AtomicUsize,
     pub running: AtomicUsize,
+}
+
+/// What kind of run a queued task gets.
+struct Job {
+    kind: TaskKind,
+    researchers: usize,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -239,6 +250,8 @@ impl Runner {
             config,
             controls: Mutex::new(HashMap::new()),
             takeovers: Mutex::new(HashMap::new()),
+            supervisor: OnceLock::new(),
+            robots: OnceLock::new(),
             queued: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
         }
@@ -390,6 +403,9 @@ impl Runner {
         for c in controls {
             c.cancel();
         }
+        if let Some(s) = self.supervisor.get() {
+            s.shutdown().await;
+        }
         self.browsers.shutdown().await;
     }
 
@@ -419,6 +435,21 @@ impl Runner {
         }
         let policy = PolicyConfig::load(&policy_profile)
             .map_err(|e| ApiError::BadRequest(format!("policy: {e}")))?;
+        let kind = req.mode.unwrap_or_default();
+        let researchers = match req.researchers {
+            Some(n) if !(1..=8).contains(&n) => {
+                return Err(ApiError::BadRequest(
+                    "researchers must be between 1 and 8".into(),
+                ));
+            }
+            Some(n) => n as usize,
+            None => self.config.research.researchers,
+        };
+        if kind == TaskKind::Agent && req.researchers.is_some() {
+            return Err(ApiError::BadRequest(
+                "researchers is for research tasks only".into(),
+            ));
+        }
         let model_profile = req.model_profile.unwrap_or_else(|| "default".into());
         let choice = self
             .llm
@@ -450,7 +481,9 @@ impl Runner {
         };
 
         let id = TaskId::new();
-        self.store.create_task(id, &spec, now_ms()).await?;
+        self.store
+            .create_task_of(id, None, kind, &spec, now_ms())
+            .await?;
         self.hub.open(id);
         let control = Arc::new(TaskControl::new());
         self.controls().insert(id, Arc::clone(&control));
@@ -471,7 +504,10 @@ impl Runner {
             let inner = tokio::spawn({
                 let me = Arc::clone(&me);
                 let control = Arc::clone(&control);
-                async move { me.run(id, spec, choice, policy, control).await }
+                async move {
+                    let job = Job { kind, researchers };
+                    me.run(id, spec, choice, policy, control, job).await;
+                }
             });
             if let Err(e) = inner.await {
                 tracing::error!(task = %id, "the run stopped abnormally: {e}");
@@ -508,6 +544,7 @@ impl Runner {
         choice: LlmChoice,
         policy: PolicyConfig,
         control: Arc<TaskControl>,
+        job: Job,
     ) {
         let permit = tokio::select! {
             p = Arc::clone(&self.slots).acquire_owned() => p.ok(),
@@ -522,7 +559,13 @@ impl Runner {
             return;
         };
         self.running.fetch_add(1, Ordering::SeqCst);
-        self.run_in_slot(id, &spec, choice, policy, control).await;
+        match job.kind {
+            TaskKind::Agent => self.run_in_slot(id, &spec, choice, policy, control).await,
+            TaskKind::Research => {
+                self.research_in_slot(id, &spec, choice, policy, control, job.researchers)
+                    .await;
+            }
+        }
         self.running.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -629,6 +672,58 @@ impl Runner {
             ch.marks.send_replace(None);
         }
         browser.close().await;
+    }
+
+    async fn research_in_slot(
+        &self,
+        id: TaskId,
+        spec: &TaskSpec,
+        choice: LlmChoice,
+        policy: PolicyConfig,
+        control: Arc<TaskControl>,
+        researchers: usize,
+    ) {
+        let downloads = self.runs_dir.join(id.to_string()).join("downloads");
+        let mut features = choice.features.clone();
+        if features.secrets.is_none() {
+            features.secrets.clone_from(&self.config.secrets);
+        }
+        let session = move || SessionOptions {
+            policy: Arc::new(RulePolicy::new(policy.clone())),
+            approver: Arc::new(crate::research::ReadOnly),
+            download_dir: downloads.clone(),
+            features: features.clone(),
+        };
+        let judge: Arc<dyn Judge> = match &choice.judge {
+            Some(settings) => Arc::new(LlmJudge {
+                llm: Arc::clone(&choice.provider),
+                settings: settings.clone(),
+            }),
+            None => Arc::new(AcceptAll),
+        };
+        let mut options = choice.options;
+        // Researchers keep findings, not site hints.
+        options.learn_hints = false;
+        let settings = &self.config.research;
+        crate::research::run(crate::research::ResearchRun {
+            id,
+            spec,
+            researchers,
+            store: self.store.clone(),
+            hub: Arc::clone(&self.hub),
+            browsers: Arc::clone(&self.browsers),
+            session: Arc::new(session),
+            llm: choice.provider,
+            actor: choice.actor,
+            reviewer: choice.judge,
+            judge,
+            options,
+            settings,
+            supervisor: crate::research::supervisor(&self.supervisor),
+            robots: crate::research::robots(&self.robots, settings),
+            control,
+        })
+        .await;
     }
 
     /// Copies the live view into the task's channel.
