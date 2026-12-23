@@ -18,6 +18,7 @@ mod error;
 mod hub;
 mod openapi;
 mod rate;
+mod research;
 mod routes;
 mod runner;
 mod security;
@@ -44,6 +45,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 pub use audit::csv_line as audit_csv_line;
 pub use auth::AuthConfig;
 pub use error::ApiError;
+pub use research::ResearchSettings;
 pub use runner::{BrowserSource, ChromeSource, ConfigLlm, LlmChoice, LlmSource, TaskBrowser};
 
 use crate::approvals::Approvals;
@@ -103,6 +105,8 @@ pub struct ServerConfig {
     pub policy_profiles: Vec<String>,
     /// Secrets the agent can type without seeing them.
     pub secrets: Option<Arc<dyn Secrets>>,
+    /// How research tasks run.
+    pub research: ResearchSettings,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -118,6 +122,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("trust_proxy", &self.trust_proxy)
             .field("policy_profiles", &self.policy_profiles)
             .field("secrets", &self.secrets.is_some())
+            .field("research", &self.research)
             .finish_non_exhaustive()
     }
 }
@@ -137,6 +142,7 @@ impl ServerConfig {
             trust_proxy: false,
             policy_profiles: POLICY_PROFILES.iter().map(|p| (*p).to_owned()).collect(),
             secrets: None,
+            research: ResearchSettings::default(),
         }
     }
 }
@@ -258,6 +264,9 @@ impl Server {
             .route("/tasks/{id}", get(routes::get_task))
             .route("/tasks/{id}/steps", get(routes::get_steps))
             .route("/tasks/{id}/events", get(routes::get_events))
+            .route("/tasks/{id}/children", get(routes::get_children))
+            .route("/tasks/{id}/findings", get(routes::get_findings))
+            .route("/tasks/{id}/report/{format}", get(routes::get_report))
             .route(
                 "/tasks/{id}/screenshots",
                 axum::routing::delete(routes::delete_screenshots),

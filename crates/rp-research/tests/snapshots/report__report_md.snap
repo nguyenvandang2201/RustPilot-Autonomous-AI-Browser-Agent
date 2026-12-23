@@ -1,0 +1,34 @@
+---
+source: crates/rp-research/tests/report.rs
+expression: to_markdown(&report)
+---
+# Dân số Lanh Hải là bao nhiêu?
+
+_Research report, 2026-12-23T04:26:40Z. 3 source(s), 3 claim(s), reviewed: 67% of sentences supported._
+
+## Trả lời
+
+Lanh Hải có khoảng 2,4 triệu dân theo điều tra năm 2025 [1][2]. Một blog ghi hơn 3,1 triệu người, khác với số liệu chính thức [1][2][3].
+
+## Conflicts between sources
+
+- "Lanh Hải có dân số 2,4 triệu người (2025)" [1][2] vs "Dân số Lanh Hải là 3,1 triệu người" [3] (different numbers: 2.4, 2025 vs 3.1)
+
+## Claims
+
+| # | Claim | Confidence | Sources |
+|---|---|---|---|
+| C1 | Lanh Hải có dân số 2,4 triệu người (2025) (disputed) | 91% | [1][2] |
+| C2 | Cảng Lanh Hải đón 14 triệu tấn hàng mỗi năm | 60% | [2] |
+| C3 | Dân số Lanh Hải là 3,1 triệu người (disputed) | 27% | [3] |
+
+## Sources
+
+1. [Niên giám thống kê Lanh Hải](https://thongke.gov.vn/lanh-hai) — thongke.gov.vn, trust 0.85, retrieved 2026-12-23
+2. [Lanh Hải – Bách khoa](https://wiki.example.org/Lanh_Hai) — wiki.example.org, trust 0.70, retrieved 2026-12-23
+3. [Blog \| du lịch &lt;Lanh Hải&gt;](http://blog.example.com/lanh) — blog.example.com, trust 0.35, retrieved 2026-12-23
+
+## Notes
+
+- 1 sentence(s) of the writer without a valid citation were left out.
+- The reviewer took out 1 sentence(s) that their sources did not support.

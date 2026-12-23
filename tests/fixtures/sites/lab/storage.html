@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Storage</title>
+</head>
+<body style="font-family: sans-serif; margin: 24px">
+<h1>What this browser remembers</h1>
+<p id="seen"></p>
+<script>
+// Shows the cookie and localStorage left by an earlier visit, then leaves its own.
+document.getElementById("seen").textContent =
+  "cookie=[" + document.cookie + "] storage=[" + localStorage.getItem("who") + "]";
+document.cookie = "who=a; path=/";
+localStorage.setItem("who", "a");
+</script>
+</body>
+</html>

@@ -9,8 +9,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rp_core::{ApprovalAnswer, TaskId};
 use rp_protocol::{
-    ApprovalDecision, ControlAction, CreateTask, EventPage, Health, InboxItem, PendingApproval,
-    Role, StepView, TaskDetail, TaskList, TaskState, TaskSummary,
+    ApprovalDecision, ChildList, ControlAction, CreateTask, EventPage, FindingList, Health,
+    InboxItem, PendingApproval, ReportFormat, Role, StepView, TaskDetail, TaskList, TaskState,
+    TaskSummary,
 };
 use rp_store::Principal;
 use serde::Deserialize;
@@ -122,6 +123,72 @@ pub(crate) async fn get_steps(
     let id = task_id(&id)?;
     summary(&state, id).await?;
     Ok(Json(state.store.steps(id).await?))
+}
+
+/// The sub-tasks of a task (the researchers of a research task), oldest first.
+#[utoipa::path(get, path = "/api/v1/tasks/{id}/children", tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses((status = 200, body = ChildList), (status = 404)))]
+pub(crate) async fn get_children(
+    State(state): State<AppState>,
+    Auth(_viewer): Auth,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ChildList>> {
+    let id = task_id(&id)?;
+    summary(&state, id).await?;
+    Ok(Json(ChildList {
+        tasks: state.store.children(id).await?,
+    }))
+}
+
+/// The findings of a research task, by number.
+#[utoipa::path(get, path = "/api/v1/tasks/{id}/findings", tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses((status = 200, body = FindingList), (status = 404)))]
+pub(crate) async fn get_findings(
+    State(state): State<AppState>,
+    Auth(_viewer): Auth,
+    Path(id): Path<String>,
+) -> ApiResult<Json<FindingList>> {
+    let id = task_id(&id)?;
+    summary(&state, id).await?;
+    Ok(Json(FindingList {
+        findings: state.store.findings(id).await?,
+    }))
+}
+
+/// The report of a research task, as a file to download.
+#[utoipa::path(get, path = "/api/v1/tasks/{id}/report/{format}", tag = "tasks",
+    params(("id" = String, Path, description = "Task id"),
+        ("format" = String, Path, description = "md, json or csv")),
+    responses((status = 200, description = "The report"),
+        (status = 404, description = "No such task, format or report yet")))]
+pub(crate) async fn get_report(
+    State(state): State<AppState>,
+    Auth(_viewer): Auth,
+    Path((id, format)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let id = task_id(&id)?;
+    let format = ReportFormat::parse(&format).ok_or(ApiError::NotFound)?;
+    let a = state
+        .store
+        .report(id, format)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let bytes = tokio::fs::read(&a.path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
+    // Always a download (never shown inline), with its real type for API clients.
+    let mut resp = file_response(bytes, format.mime());
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.mime()),
+    );
+    let name = format!("attachment; filename=\"report-{id}.{}\"", format.as_str());
+    if let Ok(v) = HeaderValue::from_str(&name) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_navigate;
-use rp_protocol::CreateTask;
+use rp_protocol::{CreateTask, TaskKind};
 
 use crate::{api, view};
 
@@ -13,6 +13,8 @@ pub fn NewTask() -> impl IntoView {
     let max_steps = RwSignal::new(String::new());
     let minutes = RwSignal::new(String::new());
     let max_cost = RwSignal::new(String::new());
+    let research = RwSignal::new(false);
+    let researchers = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let navigate = use_navigate();
@@ -28,6 +30,12 @@ pub fn NewTask() -> impl IntoView {
                 max_steps: view::parse_optional(&max_steps.get_untracked(), "Steps")?,
                 max_duration_secs: minutes.map(|m| m.saturating_mul(60)),
                 max_cost_usd: view::parse_optional(&max_cost.get_untracked(), "Cost limit")?,
+                mode: research.get_untracked().then_some(TaskKind::Research),
+                researchers: if research.get_untracked() {
+                    view::parse_optional(&researchers.get_untracked(), "Researchers")?
+                } else {
+                    None
+                },
                 ..CreateTask::default()
             })
         })();
@@ -66,6 +74,27 @@ pub fn NewTask() -> impl IntoView {
                     prop:value=move || prompt.get()
                     on:input=move |ev| prompt.set(event_target_value(&ev))
                 ></textarea>
+                <label class="check">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || research.get()
+                        on:change=move |ev| research.set(event_target_checked(&ev))
+                    />
+                    "Research: several researchers read many sources and write a report in which every sentence cites them"
+                </label>
+                <Show when=move || research.get()>
+                    <label>
+                        "Researchers at once"
+                        <input
+                            type="number"
+                            min="1"
+                            max="8"
+                            placeholder="4"
+                            prop:value=move || researchers.get()
+                            on:input=move |ev| researchers.set(event_target_value(&ev))
+                        />
+                    </label>
+                </Show>
                 <label for="start-url">"Start page (optional)"</label>
                 <input
                     id="start-url"

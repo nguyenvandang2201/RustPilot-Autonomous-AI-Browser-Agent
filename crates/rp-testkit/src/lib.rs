@@ -7,5 +7,5 @@ pub mod scripted;
 pub mod suite;
 
 pub use fixtures::{FixtureServer, fixtures_dir};
-pub use scripted::ScriptedProvider;
+pub use scripted::{RoutedProvider, ScriptedProvider};
 pub use suite::{Check, Suite, SuiteTask};

@@ -4,7 +4,9 @@ use std::str::FromStr as _;
 use std::time::Duration;
 
 use rp_core::{EventEnvelope, TaskEvent, TaskId, TaskSpec};
-use rp_protocol::{StepView, TaskList, TaskState, TaskSummary, apply_event};
+use rp_protocol::{
+    FindingView, ReportFormat, StepView, TaskKind, TaskList, TaskState, TaskSummary, apply_event,
+};
 use sha2::{Digest as _, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row as _, SqlitePool};
@@ -77,15 +79,19 @@ fn kind_of(e: &TaskEvent) -> &'static str {
     }
 }
 
-const SUMMARY_COLUMNS: &str = "id, prompt, state, answer, failure_json, created_ms, started_ms, \
-     finished_ms, steps, tokens_in, tokens_out, cost_usd";
+const SUMMARY_COLUMNS: &str = "id, parent_id, kind, prompt, state, answer, failure_json, \
+     created_ms, started_ms, finished_ms, steps, tokens_in, tokens_out, cost_usd";
 
 fn summary_of(row: &sqlx::sqlite::SqliteRow) -> Result<TaskSummary> {
     let id: String = row.try_get("id")?;
     let state: String = row.try_get("state")?;
     let failure: Option<String> = row.try_get("failure_json")?;
+    let parent: Option<String> = row.try_get("parent_id")?;
+    let kind: String = row.try_get("kind")?;
     Ok(TaskSummary {
         id: TaskId::from_str(&id).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+        parent_id: parent.and_then(|p| TaskId::from_str(&p).ok()),
+        kind: TaskKind::parse(&kind).unwrap_or_default(),
         prompt: row.try_get("prompt")?,
         state: TaskState::parse(&state).unwrap_or(TaskState::Failed),
         created_ms: u64_of(row.try_get("created_ms")?),
@@ -148,10 +154,26 @@ impl Store {
     // ---- tasks -------------------------------------------------------------------------
 
     pub async fn create_task(&self, id: TaskId, spec: &TaskSpec, created_ms: u64) -> Result<()> {
+        self.create_task_of(id, None, TaskKind::Agent, spec, created_ms)
+            .await
+    }
+
+    /// A task of a kind, possibly the sub-task of `parent`.
+    pub async fn create_task_of(
+        &self,
+        id: TaskId,
+        parent: Option<TaskId>,
+        kind: TaskKind,
+        spec: &TaskSpec,
+        created_ms: u64,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO tasks (id, prompt, state, spec_json, created_ms) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, parent_id, kind, prompt, state, spec_json, created_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
+        .bind(parent.map(|p| p.to_string()))
+        .bind(kind.as_str())
         .bind(&spec.prompt)
         .bind(TaskState::Queued.as_str())
         .bind(serde_json::to_string(spec)?)
@@ -222,7 +244,18 @@ impl Store {
         )))
     }
 
-    /// Newest first. `cursor` is the `next_cursor` of the previous page.
+    /// The sub-tasks of a task, oldest first.
+    pub async fn children(&self, parent: TaskId) -> Result<Vec<TaskSummary>> {
+        let sql = format!("SELECT {SUMMARY_COLUMNS} FROM tasks WHERE parent_id = ? ORDER BY id");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(parent.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(summary_of).collect()
+    }
+
+    /// Top-level tasks, newest first (sub-tasks are listed by [`Self::children`]).
+    /// `cursor` is the `next_cursor` of the previous page.
     pub async fn list_tasks(
         &self,
         state: Option<TaskState>,
@@ -231,7 +264,7 @@ impl Store {
         limit: u32,
     ) -> Result<TaskList> {
         let limit = limit.clamp(1, 200);
-        let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM tasks WHERE 1 = 1");
+        let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM tasks WHERE parent_id IS NULL");
         if state.is_some() {
             sql.push_str(" AND state = ?");
         }
@@ -484,6 +517,62 @@ impl Store {
         rows.iter()
             .map(|r| Ok(serde_json::from_str(&r.try_get::<String, _>("view_json")?)?))
             .collect()
+    }
+
+    // ---- research ----------------------------------------------------------------------
+
+    /// Stores a finding; one already stored under its number is left alone.
+    pub async fn add_finding(&self, task: TaskId, finding: &FindingView) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO findings (task_id, n, agent, created_ms, finding_json) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (task_id, n) DO NOTHING",
+        )
+        .bind(task.to_string())
+        .bind(i64::from(finding.n))
+        .bind(&finding.agent)
+        .bind(i64_of(now_ms()))
+        .bind(serde_json::to_string(finding)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The findings of a task, by number.
+    pub async fn findings(&self, task: TaskId) -> Result<Vec<FindingView>> {
+        let rows = sqlx::query("SELECT finding_json FROM findings WHERE task_id = ? ORDER BY n")
+            .bind(task.to_string())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(serde_json::from_str(
+                    &r.try_get::<String, _>("finding_json")?,
+                )?)
+            })
+            .collect()
+    }
+
+    /// Stores a task's report in one format (an artifact of kind `report_<format>`).
+    pub async fn put_report(&self, task: TaskId, format: ReportFormat, text: &str) -> Result<()> {
+        let kind = format!("report_{}", format.as_str());
+        self.put_artifact(Some(task), &kind, format.mime(), text.as_bytes())
+            .await?;
+        Ok(())
+    }
+
+    /// The latest report of a task in a format.
+    pub async fn report(&self, task: TaskId, format: ReportFormat) -> Result<Option<Artifact>> {
+        let row = sqlx::query(
+            "SELECT id FROM artifacts WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(task.to_string())
+        .bind(format!("report_{}", format.as_str()))
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => self.artifact(&r.try_get::<String, _>("id")?).await,
+            None => Ok(None),
+        }
     }
 
     // ---- artifacts ---------------------------------------------------------------------

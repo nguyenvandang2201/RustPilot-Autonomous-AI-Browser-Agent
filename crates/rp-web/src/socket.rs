@@ -216,7 +216,8 @@ fn received(ev: MessageEvent) {
         | ServerMsg::Takeover { task_id, .. }
         | ServerMsg::Approval { task_id, .. }
         | ServerMsg::ApprovalClosed { task_id, .. }
-        | ServerMsg::Highlight { task_id, .. } => {
+        | ServerMsg::Highlight { task_id, .. }
+        | ServerMsg::Finding { task_id, .. } => {
             let handler = with(|s| s.subs.get(task_id).map(|sub| Rc::clone(&sub.handler)));
             if let Some(h) = handler {
                 h(Incoming::Msg(&msg));

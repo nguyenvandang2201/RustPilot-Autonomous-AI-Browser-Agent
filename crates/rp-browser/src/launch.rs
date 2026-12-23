@@ -104,6 +104,7 @@ pub struct Browser {
     pub(crate) viewport: (u32, u32),
     watchdog: tokio::task::JoinHandle<()>,
     profile: PathBuf,
+    pid: Option<u32>,
 }
 
 fn fresh_profile_dir() -> Result<PathBuf, BrowserError> {
@@ -207,9 +208,10 @@ impl Browser {
             builder = builder.args(cfg.extra_args.iter().map(String::as_str));
         }
         let config = builder.build().map_err(BrowserError::Launch)?;
-        let (browser, mut handler) = chromey::Browser::launch(config)
+        let (mut browser, mut handler) = chromey::Browser::launch(config)
             .await
             .map_err(|e| BrowserError::Launch(e.to_string()))?;
+        let pid = browser.get_mut_child().and_then(|c| c.as_mut_inner().id());
         let alive = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&alive);
         let handler = tokio::spawn(async move {
@@ -229,7 +231,25 @@ impl Browser {
             viewport: cfg.viewport,
             watchdog,
             profile,
+            pid,
         })
+    }
+
+    /// The Chrome process id.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Memory of Chrome and its helper processes in MB: the sum of their proportional set
+    /// sizes, so pages shared between them count once. Linux only.
+    pub async fn memory_mb(&self) -> Option<u64> {
+        let pid = self.pid?;
+        tokio::task::spawn_blocking(move || crate::procmem::tree_pss_kb(pid))
+            .await
+            .ok()
+            .flatten()
+            .map(|kb| kb / 1024)
     }
 
     /// Opens an isolated session (a new `BrowserContext` with one blank tab).

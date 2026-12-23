@@ -1,6 +1,7 @@
 //! Chrome driver and executor for the browser toolset (CDP through `chromey`, ADR-001).
 //!
 //! - [`Browser`] launches Chrome with a throwaway profile.
+//! - [`BrowserPool`] keeps Chrome processes warm and leases a fresh session per task.
 //! - [`Session`] is one isolated `BrowserContext` with its tabs. It runs the members of
 //!   `browser_toolset_20260801`: perception (`read_page`, `find`), input with actionability
 //!   checks, auto-wait, tabs, dialogs, downloads and the policy gate.
@@ -15,6 +16,8 @@ mod input;
 mod js;
 mod launch;
 mod live;
+mod pool;
+mod procmem;
 mod session;
 mod tab;
 mod takeover;
@@ -25,6 +28,8 @@ pub use error::BrowserError;
 pub use fetch_guard::{Resolver, StaticResolver, SystemResolver};
 pub use launch::{Browser, ChromeConfig, chrome_candidates, find_chrome};
 pub use live::{LiveFrame, LiveView, Mark};
+pub use pool::{BrowserPool, Lease, PoolConfig, PoolStats};
+pub use procmem::process_memory_mb;
 pub use session::{
     ApprovalNote, BatchReport, InjectionNote, Session, SessionFeatures, SessionOptions, VisionMode,
 };

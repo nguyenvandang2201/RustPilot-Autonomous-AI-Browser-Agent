@@ -182,6 +182,7 @@ impl LlmProvider for ScriptedProvider {
             results: Vec::new(),
             notes: Vec::new(),
             log: vec![],
+            delay: std::time::Duration::ZERO,
         }))
     }
 
@@ -203,6 +204,8 @@ struct ScriptedSession {
     results: Vec<ToolOutcome>,
     notes: Vec<String>,
     log: Vec<Value>,
+    /// Waited before each turn (a model takes time; fan-out tests measure it).
+    delay: std::time::Duration,
 }
 
 #[async_trait]
@@ -210,6 +213,9 @@ impl LlmSession for ScriptedSession {
     async fn next_turn(&mut self) -> Result<AssistantTurn, LlmError> {
         if let Some(e) = self.errors.lock().ok().and_then(|mut q| q.pop_front()) {
             return Err(e);
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
         }
         let step = self.steps.lock().ok().and_then(|mut q| q.pop_front());
         let Some(mut step) = step else {
@@ -250,5 +256,96 @@ impl LlmSession for ScriptedSession {
 
     fn transcript(&self) -> Value {
         json!({ "task": self.task, "messages": self.log })
+    }
+}
+
+type Route = dyn Fn(&SessionSetup) -> Vec<Step> + Send + Sync;
+type Answer = dyn Fn(&StructuredRequest) -> Option<Value> + Send + Sync;
+
+/// Like [`ScriptedProvider`] for many agents at once: every session gets its own steps from
+/// `route` (which sees the session's task and tools), and structured requests are answered
+/// by a closure, so parallel sub-agents do not race for one shared script.
+pub struct RoutedProvider {
+    route: Box<Route>,
+    answer: Box<Answer>,
+    delay: std::time::Duration,
+    pub setups: Arc<Mutex<Vec<SessionSetup>>>,
+    pub requests: Arc<Mutex<Vec<StructuredRequest>>>,
+}
+
+impl RoutedProvider {
+    #[must_use]
+    pub fn new(route: impl Fn(&SessionSetup) -> Vec<Step> + Send + Sync + 'static) -> Self {
+        Self {
+            route: Box::new(route),
+            answer: Box::new(|_| None),
+            delay: std::time::Duration::ZERO,
+            setups: Arc::new(Mutex::new(Vec::new())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Answers `structured` requests; `None` makes the request fail.
+    #[must_use]
+    pub fn with_answers(
+        mut self,
+        answer: impl Fn(&StructuredRequest) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        self.answer = Box::new(answer);
+        self
+    }
+
+    /// Time every turn and structured answer takes.
+    #[must_use]
+    pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    /// The tasks of the sessions started so far.
+    #[must_use]
+    pub fn tasks(&self) -> Vec<String> {
+        self.setups
+            .lock()
+            .map(|s| s.iter().map(|x| x.task.clone()).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for RoutedProvider {
+    fn name(&self) -> &str {
+        "routed"
+    }
+
+    fn start(&self, setup: SessionSetup) -> Result<Box<dyn LlmSession>, LlmError> {
+        let steps = (self.route)(&setup);
+        let task = setup.task.clone();
+        if let Ok(mut s) = self.setups.lock() {
+            s.push(setup);
+        }
+        Ok(Box::new(ScriptedSession {
+            steps: Arc::new(Mutex::new(steps.into())),
+            errors: Arc::new(Mutex::new(VecDeque::new())),
+            task,
+            turn: 0,
+            results: Vec::new(),
+            notes: Vec::new(),
+            log: vec![],
+            delay: self.delay,
+        }))
+    }
+
+    async fn structured(&self, request: StructuredRequest) -> Result<(Value, Usage), LlmError> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        let answer = (self.answer)(&request);
+        if let Ok(mut r) = self.requests.lock() {
+            r.push(request);
+        }
+        answer
+            .map(|v| (v, Usage::default()))
+            .ok_or_else(|| LlmError::Api("no scripted answer for this request".into()))
     }
 }

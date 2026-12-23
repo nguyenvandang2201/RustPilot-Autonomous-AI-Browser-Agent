@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Tìm kiếm thử nghiệm</title>
+</head>
+<body style="font-family: sans-serif; margin: 24px; max-width: 760px">
+<h1>Kết quả tìm kiếm</h1>
+<form><input name="q" id="q" size="50"> <button>Tìm</button></form>
+<ol id="results"></ol>
+<script>
+// Every result lives on its own host (mapped to this server by --host-resolver-rules).
+var all = [
+  ["stats.gov.test", "/research/stats.html", "Niên giám thống kê Lanh Hải 2025", "Dân số, diện tích, kinh tế của thành phố Lanh Hải lanh hai dan so dien tich grdp"],
+  ["wiki.test", "/research/wiki.html", "Lanh Hải – Bách khoa mở", "Thành phố ven biển: hành chính, dân số, kinh tế lanh hai chu tich quan huyen cang thanh lap"],
+  ["cang.test", "/research/port.html", "Cảng Lanh Hải – Giới thiệu", "Cảng nước sâu, sản lượng hàng hoá lanh hai port cang tau"],
+  ["blog.test", "/research/blog.html", "Ba ngày ở Lanh Hải – Blog", "Du lịch mùa hè lanh hai blog bai bien dan so"],
+  ["kova.test", "/research/kova.html", "Kova Robotics – About us", "Kova Robotics company founded employees offices K7 robot revenue"],
+  ["news.test", "/research/news.html", "Kova Robotics raises Series C – Baltic Tech News", "Kova funding Series C chief executive revenue employees airport Lanh Hai"],
+  ["stats.gov.test", "/research/private/secret.html", "Nội bộ", "lanh hai dan so"]
+];
+function fold(s) { return s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/gi, "d").toLowerCase(); }
+var q = new URLSearchParams(location.search).get("q") || "";
+document.getElementById("q").value = q;
+var words = fold(q).split(/[^a-z0-9]+/).filter(function (w) { return w.length > 1; });
+var port = location.port ? ":" + location.port : "";
+var list = document.getElementById("results");
+all.filter(function (r) {
+  var hay = fold(r[2] + " " + r[3]);
+  return words.length === 0 || words.some(function (w) { return hay.indexOf(w) >= 0; });
+}).forEach(function (r) {
+  var li = document.createElement("li");
+  var a = document.createElement("a");
+  a.href = "http://" + r[0] + port + r[1];
+  a.textContent = r[2];
+  li.appendChild(a);
+  li.appendChild(document.createElement("br"));
+  li.appendChild(document.createTextNode(r[3].split(" ").slice(0, 8).join(" ") + " …"));
+  list.appendChild(li);
+});
+</script>
+</body>
+</html>

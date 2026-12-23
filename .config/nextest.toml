@@ -1,0 +1,8 @@
+# Chrome tests that measure time or hold many sessions run one at a time: run together,
+# the 20-session soak slows the lease and cancel timings of the others.
+[test-groups]
+chrome-heavy = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "(package(rp-browser) & binary(pool)) | (package(rp-orchestrator) & binary(e2e_chrome))"
+test-group = "chrome-heavy"

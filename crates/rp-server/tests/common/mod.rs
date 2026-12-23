@@ -39,6 +39,21 @@ pub struct FakeBrowser {
     frames: watch::Sender<Option<LiveFrame>>,
     marks: watch::Sender<Option<Mark>>,
     count: u64,
+    url: String,
+    visited: Vec<String>,
+}
+
+/// The text of the pages of the fake web that have any.
+pub fn page_text(url: &str) -> Option<&'static str> {
+    match url {
+        "https://stats.test/lanh" => Some(
+            "Niên giám Lanh Hải\nTheo điều tra năm 2025, dân số của thành phố là 2,4 triệu người.",
+        ),
+        "https://port.test/lanh" => {
+            Some("Cảng Lanh Hải\nCảng Lanh Hải đón 14 triệu tấn hàng mỗi năm.")
+        }
+        _ => None,
+    }
 }
 
 #[async_trait]
@@ -50,6 +65,8 @@ impl BrowserSource for FakeBrowsers {
             frames: watch::Sender::new(None),
             marks: watch::Sender::new(None),
             count: 0,
+            url: "https://shop.test/".into(),
+            visited: Vec::new(),
         }))
     }
 }
@@ -73,6 +90,23 @@ impl Executor for FakeBrowser {
                 jpeg: Arc::new(JPEG.to_vec()),
                 number: self.count,
             }));
+            if c.name == "navigate" {
+                let url = c.input["url"].as_str().unwrap_or("").to_owned();
+                self.url.clone_from(&url);
+                self.visited.push(url.clone());
+                report
+                    .outcomes
+                    .push(ToolOutcome::text(c, format!("Navigated to {url}")));
+                continue;
+            }
+            if c.name == "get_page_text"
+                && let Some(text) = page_text(&self.url)
+            {
+                report
+                    .outcomes
+                    .push(ToolOutcome::text(c, format!("Title: page\n\n{text}")));
+                continue;
+            }
             if c.name == "left_click" {
                 let answer = self
                     .approver
@@ -114,7 +148,11 @@ impl Executor for FakeBrowser {
     }
 
     async fn page(&self) -> Option<(String, String)> {
-        Some(("https://shop.test/".into(), "Shop".into()))
+        Some((self.url.clone(), "Shop".into()))
+    }
+
+    async fn visited(&self) -> Vec<String> {
+        self.visited.clone()
     }
 
     async fn screenshot(&self) -> Option<Vec<u8>> {

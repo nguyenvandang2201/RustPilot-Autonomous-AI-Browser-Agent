@@ -8,7 +8,8 @@ use anthropic::types::beta::messages::{
     BetaContextManagementConfigEdit, BetaEffortLevel, BetaFallbacksParam, BetaJsonOutputFormat,
     BetaMessage, BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaThinkingConfigAdaptive,
     BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
-    BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, MessageCreateParams,
+    BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaWebSearchTool20260318,
+    MessageCreateParams,
 };
 use async_trait::async_trait;
 use rp_core::{ContentBlock, ToolCall, ToolOutcome};
@@ -248,6 +249,15 @@ impl LlmProvider for ClaudeProvider {
                 params = params.add_beta(b);
             }
             params = params.context_management(config);
+        }
+        if let Some(ws) = &setup.web_search {
+            let mut tool = BetaWebSearchTool20260318::new().max_uses(i64::from(ws.max_uses.max(1)));
+            if !ws.allowed_domains.is_empty() {
+                tool = tool.allowed_domains(ws.allowed_domains.clone());
+            } else if !ws.blocked_domains.is_empty() {
+                tool = tool.blocked_domains(ws.blocked_domains.clone());
+            }
+            params = params.add_tool(tool);
         }
         // Tools sorted by name: a stable prefix for caching.
         let mut tools = setup.tools.clone();

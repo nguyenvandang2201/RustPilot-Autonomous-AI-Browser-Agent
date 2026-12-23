@@ -1,5 +1,5 @@
-//! RustPilot command-line interface: `run`, `eval`, `serve`, `user`, `token`, `secret`,
-//! `audit`, `memory`, `gc` and `doctor`.
+//! RustPilot command-line interface: `run`, `research`, `eval`, `serve`, `user`, `token`,
+//! `secret`, `audit`, `memory`, `gc` and `doctor`.
 
 mod admin;
 mod console;
@@ -7,6 +7,7 @@ mod doctor;
 mod eval;
 mod housekeeping;
 mod report;
+mod research;
 mod run;
 mod serve;
 
@@ -25,6 +26,8 @@ struct Cli {
 enum Command {
     /// Run one task in a fresh browser.
     Run(run::RunArgs),
+    /// Research a question with several agents in parallel; prints a cited report.
+    Research(research::ResearchArgs),
     /// Run a task suite and report the success rate.
     Eval(eval::EvalArgs),
     /// Serve the web UI and its API (http://127.0.0.1:7878).
@@ -92,6 +95,7 @@ fn main() -> ExitCode {
     let result = runtime.block_on(async {
         match command {
             Command::Run(args) => run::run(args).await,
+            Command::Research(args) => research::research(args).await,
             Command::Eval(args) => eval::eval(args).await,
             Command::Serve(args) => serve::serve(args).await,
             Command::User(cmd) => admin::user(cmd).await,

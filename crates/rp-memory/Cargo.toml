@@ -7,7 +7,14 @@ rust-version.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+# A multilingual sentence model (ONNX Runtime, CPU) instead of the hash embedder. It downloads
+# the runtime when built and the model (~120 MB) on first use.
+fastembed = ["dep:fastembed"]
+
 [dependencies]
+fastembed = { workspace = true, optional = true }
+rp-perception.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

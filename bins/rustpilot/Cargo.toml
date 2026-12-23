@@ -11,14 +11,20 @@ repository.workspace = true
 name = "rustpilot"
 path = "src/main.rs"
 
+[features]
+# The multilingual embedding model for `research --embedder e5` (downloads ~120 MB once).
+fastembed = ["rp-memory/fastembed"]
+
 [dependencies]
 rp-agent.workspace = true
 rp-browser.workspace = true
 rp-core.workspace = true
 rp-llm.workspace = true
 rp-memory.workspace = true
+rp-orchestrator.workspace = true
 rp-policy.workspace = true
 rp-protocol.workspace = true
+rp-research.workspace = true
 rp-server.workspace = true
 rp-store.workspace = true
 rp-testkit.workspace = true

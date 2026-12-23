@@ -33,6 +33,9 @@ pub struct TaskContext<'a> {
     pub plan: Option<&'a str>,
     /// Site hints, already wrapped as untrusted data.
     pub site_hints: Option<&'a str>,
+    /// What RustPilot asks of this run besides the task (a sub-agent's role, a research
+    /// method). Text from web pages inside it must already be wrapped as untrusted data.
+    pub instructions: Option<&'a str>,
 }
 
 /// The first user message.
@@ -47,6 +50,7 @@ pub fn task_prompt(prompt: &str, c: &TaskContext<'_>) -> Result<String, PromptEr
             max_steps => c.max_steps,
             plan => c.plan,
             site_hints => c.site_hints,
+            instructions => c.instructions,
         },
     )
 }

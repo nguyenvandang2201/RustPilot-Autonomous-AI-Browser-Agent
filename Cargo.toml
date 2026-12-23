@@ -21,9 +21,11 @@ rp-browser = { path = "crates/rp-browser" }
 rp-core = { path = "crates/rp-core" }
 rp-llm = { path = "crates/rp-llm" }
 rp-memory = { path = "crates/rp-memory" }
+rp-orchestrator = { path = "crates/rp-orchestrator" }
 rp-perception = { path = "crates/rp-perception" }
 rp-policy = { path = "crates/rp-policy" }
 rp-protocol = { path = "crates/rp-protocol" }
+rp-research = { path = "crates/rp-research" }
 rp-server = { path = "crates/rp-server" }
 rp-store = { path = "crates/rp-store" }
 rp-testkit = { path = "crates/rp-testkit" }
@@ -38,6 +40,8 @@ chacha20poly1305 = "0.10"
 chromey = "3"
 clap = { version = "4.6", features = ["derive", "env"] }
 console_error_panic_hook = "0.1"
+# Optional local embedding model for semantic memory (rp-memory feature `fastembed`).
+fastembed = { version = "8.1", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"] }
 futures = "0.3"
 getrandom = "0.3"
 gloo-net = { version = "0.8", default-features = false }

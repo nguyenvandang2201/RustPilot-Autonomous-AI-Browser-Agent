@@ -2,11 +2,13 @@
 
 mod approval_card;
 mod live_view;
+mod research;
 mod task_row;
 mod timeline;
 
 pub use approval_card::ApprovalCard;
 pub use live_view::{LiveView, ScreenshotView};
+pub use research::{ResearchPanel, merge_findings};
 pub use task_row::{StateBadge, TaskRow};
 pub use timeline::Timeline;
 

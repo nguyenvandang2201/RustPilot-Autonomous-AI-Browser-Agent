@@ -37,7 +37,8 @@ impl utoipa::Modify for Security {
         Events and the live view stream on the WebSocket `/ws` (see `rp_protocol::ClientMsg` and `ServerMsg`)."),
     paths(
         routes::create_task, routes::list_tasks, routes::get_task, routes::get_steps,
-        routes::get_events, routes::pause, routes::resume, routes::cancel,
+        routes::get_events, routes::get_children, routes::get_findings, routes::get_report,
+        routes::pause, routes::resume, routes::cancel,
         routes::list_approvals, routes::decide, routes::inbox, routes::approval_screenshot,
         routes::screenshot, routes::delete_screenshots, routes::artifact,
         routes::health, routes::metrics,

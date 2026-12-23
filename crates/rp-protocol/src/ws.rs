@@ -4,7 +4,7 @@
 use rp_core::{EventEnvelope, TaskId, UserInput};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{PendingApproval, TaskSummary};
+use crate::api::{FindingView, PendingApproval, TaskSummary};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -97,6 +97,11 @@ pub enum ServerMsg {
         task_id: TaskId,
         active: bool,
         by: Option<String>,
+    },
+    /// A researcher of a research task recorded a finding.
+    Finding {
+        task_id: TaskId,
+        finding: FindingView,
     },
     /// The client fell behind and missed events: subscribe again from its last `seq`.
     Lagged {

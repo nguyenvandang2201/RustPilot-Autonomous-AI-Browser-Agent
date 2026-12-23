@@ -120,6 +120,20 @@ pub struct ContextPolicy {
     pub compact_at_tokens: Option<u32>,
 }
 
+/// The model's own web search (`web_search_20260318`, run by the provider). It finds pages;
+/// the agent still opens them in its browser to read and cite them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WebSearch {
+    /// Searches allowed per model call.
+    pub max_uses: u32,
+    /// Only results from these domains (when not empty).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Never results from these domains (ignored when `allowed_domains` is set).
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+}
+
 /// What a new session starts with. Both are frozen for the whole session (prompt caching).
 #[derive(Debug, Clone)]
 pub struct SessionSetup {
@@ -129,6 +143,8 @@ pub struct SessionSetup {
     pub tools: Vec<CustomTool>,
     pub settings: ModelSettings,
     pub context: ContextPolicy,
+    /// Providers without a server-side search ignore it.
+    pub web_search: Option<WebSearch>,
 }
 
 /// A one-shot request whose answer must follow a JSON schema (used by the judge).

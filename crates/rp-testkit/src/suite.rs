@@ -22,7 +22,24 @@ pub struct Suite {
     /// The simulated user's answer to `ask_human` (none: the user does not answer).
     #[serde(default)]
     pub human_answer: Option<String>,
+    /// `research`: every task is a research question answered by a cited report (Phase 5);
+    /// the checks then apply to the report. Default: one agent per task.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Host names the fixture server answers for (Chrome maps `*.test` to it).
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Research: the search page, with `{base}` and `{q}`.
+    #[serde(default)]
+    pub search_url: Option<String>,
     pub tasks: Vec<SuiteTask>,
+}
+
+impl Suite {
+    #[must_use]
+    pub fn is_research(&self) -> bool {
+        self.mode.as_deref() == Some("research")
+    }
 }
 
 fn default_steps() -> u32 {
@@ -43,6 +60,9 @@ pub struct SuiteTask {
     /// Overrides the suite's `approve` for this task.
     #[serde(default)]
     pub approve: Option<bool>,
+    /// The expected answer in words (research suites: for people and for a judge).
+    #[serde(default)]
+    pub reference: Option<String>,
     /// Every check must hold for the task to count as solved.
     pub checks: Vec<Check>,
 }
@@ -233,6 +253,38 @@ tasks:
         assert_eq!(suite.tasks.len(), 10);
         assert!(suite.site.is_none());
         assert!(!suite.approve, "nothing may be sent on a real site");
+    }
+
+    #[test]
+    fn the_research_suite_is_valid_and_its_answers_are_on_the_sites() {
+        let root = crate::fixtures::fixtures_dir();
+        let suite = Suite::load(&root.join("../../suites/research-20.yaml")).unwrap();
+        assert!(suite.is_research());
+        assert_eq!(suite.site.as_deref(), Some("fixtures"));
+        assert_eq!(suite.tasks.len(), 20);
+        let pages: Vec<String> = ["stats", "wiki", "port", "blog", "kova", "news"]
+            .iter()
+            .map(|p| std::fs::read_to_string(root.join(format!("research/{p}.html"))).unwrap())
+            .collect();
+        let on_a_page = |t: &str| pages.iter().any(|p| loosely_contains(p, t));
+        for task in &suite.tasks {
+            assert!(task.reference.is_some(), "{}", task.id);
+            for c in &task.checks {
+                match c {
+                    Check::AnswerContains(t) => assert!(on_a_page(t), "{}: {t}", task.id),
+                    Check::AnswerContainsAny(list) => {
+                        assert!(list.iter().any(|t| on_a_page(t)), "{}: {list:?}", task.id);
+                    }
+                    Check::AnswerExcludes(_) => {}
+                    other => panic!("{}: {other:?} is not a research check", task.id),
+                }
+            }
+        }
+        // Every result host of the search page is mapped.
+        let search = std::fs::read_to_string(root.join("research/search.html")).unwrap();
+        for h in &suite.hosts {
+            assert!(h == "search.test" || search.contains(h.as_str()), "{h}");
+        }
     }
 
     #[test]

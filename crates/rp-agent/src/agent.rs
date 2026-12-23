@@ -55,6 +55,12 @@ pub struct AgentOptions {
     pub learn_hints: bool,
     /// The model behind `find`, when the browser session uses one; its usage is added to the run.
     pub finder: Option<Arc<LlmFinder>>,
+    /// Tools added by other crates (sub-agents, extraction).
+    pub tools: Vec<Arc<dyn crate::toolbox::AgentTool>>,
+    /// Added to the first message: a sub-agent's role, a research method.
+    pub instructions: Option<String>,
+    /// The model's own web search, to find pages (it still opens them to read them).
+    pub web_search: Option<rp_llm::WebSearch>,
 }
 
 /// Everything a run needs besides the browser.
@@ -123,6 +129,7 @@ struct Run<'a> {
     /// URL and fingerprint of the page before the next actions.
     page_url: String,
     fingerprint: Option<u64>,
+    limits: rp_core::Limits,
 }
 
 fn now_ms() -> u64 {
@@ -329,10 +336,20 @@ impl Run<'_> {
                     "ask_human" => self.ask_human(call).await,
                     "update_plan" => self.update_plan(call),
                     "save_finding" => self.save_finding(&mut *exec, call).await,
-                    _ => ToolOutcome::error(
-                        call,
-                        format!("Error: there is no tool named `{}`.", call.name),
-                    ),
+                    name => match self
+                        .deps
+                        .options
+                        .tools
+                        .iter()
+                        .find(|t| t.spec().name == name)
+                        .cloned()
+                    {
+                        Some(tool) => self.call_tool(&*tool, &mut *exec, call).await,
+                        None => ToolOutcome::error(
+                            call,
+                            format!("Error: there is no tool named `{}`.", call.name),
+                        ),
+                    },
                 }
             };
             failed |= outcome.is_error;
@@ -350,6 +367,29 @@ impl Run<'_> {
             outcomes.push(outcome);
         }
         Ok(outcomes)
+    }
+
+    async fn call_tool(
+        &mut self,
+        tool: &dyn crate::toolbox::AgentTool,
+        exec: &mut dyn Executor,
+        call: &ToolCall,
+    ) -> ToolOutcome {
+        let ctx = crate::toolbox::ToolContext {
+            task_id: self.task_id,
+            step: self.step,
+            exec,
+            control: self.deps.control.clone(),
+            cost_left_usd: (self.limits.max_cost_usd - self.usage.cost_usd).max(0.0),
+            steps_left: self.limits.max_steps.saturating_sub(self.step),
+        };
+        let reply = tool.call(ctx, &call.input).await;
+        self.add_helper_usage(&reply.usage);
+        if reply.is_error {
+            ToolOutcome::error(call, reply.text)
+        } else {
+            ToolOutcome::text(call, reply.text)
+        }
     }
 
     fn propose(&mut self, call: &ToolCall) {
@@ -478,6 +518,7 @@ pub async fn run_task_with_id(
         stats: RunStats::default(),
         page_url: String::new(),
         fingerprint: None,
+        limits: spec.limits.clone(),
     };
     run.emit(TaskEvent::TaskStarted { spec: spec.clone() });
     let started = Instant::now();
@@ -727,6 +768,7 @@ async fn drive(
     if run.deps.human.is_some() {
         custom.push(tools::ask_human());
     }
+    custom.extend(opts.tools.iter().map(|t| t.spec()));
     let setup = match (
         prompt::system_prompt(run.deps.human.is_some()),
         prompt::task_prompt(
@@ -737,6 +779,7 @@ async fn drive(
                 max_steps: limits.max_steps,
                 plan: rendered_plan.as_deref(),
                 site_hints: hints_text.as_deref(),
+                instructions: opts.instructions.as_deref(),
             },
         ),
     ) {
@@ -746,6 +789,7 @@ async fn drive(
             tools: custom,
             settings: run.deps.actor.clone(),
             context: opts.context.clone(),
+            web_search: opts.web_search.clone(),
         },
         (Err(e), _) | (_, Err(e)) => {
             return (

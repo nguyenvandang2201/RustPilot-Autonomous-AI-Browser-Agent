@@ -159,6 +159,8 @@ pub struct Session {
     /// The active tab, for takeover.
     active_page: watch::Sender<Option<Page>>,
     takeover_events: Arc<AtomicU64>,
+    /// Every page the session's tabs went to, in order (citations are checked against it).
+    visited: crate::tab::Visited,
 }
 
 /// Shown instead of a tab title that looked like instructions to the agent.
@@ -275,6 +277,7 @@ impl Session {
             injections: Vec::new(),
             active_page: watch::Sender::new(None),
             takeover_events: Arc::new(AtomicU64::new(0)),
+            visited: crate::tab::Visited::default(),
         };
         session.open_tab("about:blank").await?;
         Ok(session)
@@ -293,7 +296,14 @@ impl Session {
     async fn adopt(&mut self, page: Page, url: &str) -> Exec<String> {
         self.next_tab += 1;
         let id = format!("tab-{}", self.next_tab);
-        let mut tab = Tab::attach(id.clone(), page, self.viewport, self.guard.as_ref()).await?;
+        let mut tab = Tab::attach(
+            id.clone(),
+            page,
+            self.viewport,
+            self.guard.as_ref(),
+            self.visited.clone(),
+        )
+        .await?;
         tab.opened_url = url.to_owned();
         if let Ok(mut f) = self.frames.lock() {
             f.insert(tab.target_id.clone());
@@ -333,6 +343,13 @@ impl Session {
             t.tree = None;
         }
         self.publish_active();
+    }
+
+    /// The pages this session's tabs went to, in order, without repeats in a row
+    /// (`about:blank` left out).
+    #[must_use]
+    pub fn visited(&self) -> Vec<String> {
+        self.visited.list().iter().map(|u| self.mask(u)).collect()
     }
 
     /// Requests the guard blocked so far.
@@ -389,6 +406,13 @@ impl Session {
         let url = t.page.url().await.ok().flatten().unwrap_or_default();
         let title = t.page.get_title().await.ok().flatten().unwrap_or_default();
         Some((url, title))
+    }
+
+    /// URL and title of the active tab as reports may show them: secrets masked, a title
+    /// that looks like an injection hidden (same forms as [`Self::visited`]).
+    pub async fn active_page_safe(&self) -> Option<(String, String)> {
+        let (url, title) = self.active_page().await?;
+        Some((self.mask(&url), self.safe_title(&title)))
     }
 
     /// A JPEG of the active tab's viewport (for the trace).

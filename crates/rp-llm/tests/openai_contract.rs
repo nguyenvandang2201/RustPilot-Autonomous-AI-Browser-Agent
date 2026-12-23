@@ -52,6 +52,7 @@ async fn tool_calls_round_trip() {
             system: "sys".into(),
             task: "go".into(),
             tools: vec![tools::ask_human()],
+            web_search: None,
             context: Default::default(),
             settings: ModelSettings {
                 model: "qwen3".into(),
@@ -131,6 +132,7 @@ async fn http_errors_are_reported() {
             system: "s".into(),
             task: "t".into(),
             tools: vec![],
+            web_search: None,
             context: Default::default(),
             settings: ModelSettings {
                 model: "m".into(),
