@@ -131,7 +131,7 @@ pub trait Policy: Send + Sync {
 }
 
 /// A request for a human to approve one action.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub call_id: String,
     /// The toolset member, e.g. `left_click`.
@@ -144,7 +144,9 @@ pub struct ApprovalRequest {
     /// The text the action enters (`type`, `form_input`), which the user may change.
     /// Secrets appear as their `{{secret:name}}` placeholder.
     pub value: Option<String>,
-    /// A JPEG of the page with the element outlined.
+    /// A JPEG of the page with the element outlined. Not serialized: whoever sends a request
+    /// elsewhere sends the picture its own way.
+    #[serde(skip)]
     pub screenshot: Option<Vec<u8>>,
 }
 
@@ -163,7 +165,7 @@ impl std::fmt::Debug for ApprovalRequest {
 }
 
 /// The user's decision on an [`ApprovalRequest`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalAnswer {
     pub approved: bool,
     /// A changed value to enter instead of the proposed one (approved actions only).

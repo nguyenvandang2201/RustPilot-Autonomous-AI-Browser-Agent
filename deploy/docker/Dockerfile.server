@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1
+#
+# The RustPilot server of a cluster (`rustpilot serve --nats …`): API, web UI and
+# coordinator, without a browser (the workers have them). For one machine without NATS use
+# ./Dockerfile, which has Chromium.
+#
+#   docker build -f deploy/docker/Dockerfile.server -t rustpilot-server:local .
+
+# ---- build ----------------------------------------------------------------------------
+FROM rust:1.100.1-bookworm AS build
+WORKDIR /src
+RUN rustup target add wasm32-unknown-unknown \
+ && cargo install --locked trunk --version 0.22.3
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    (cd crates/rp-web && trunk build --release) \
+ && cargo build --release --locked -p rustpilot \
+ && install -D target/release/rustpilot /out/rustpilot \
+ && cp -r crates/rp-web/dist /out/web
+
+# ---- run ------------------------------------------------------------------------------
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --user-group --create-home --home-dir /home/rustpilot \
+      --shell /usr/sbin/nologin rustpilot \
+ && install -d -o rustpilot -g rustpilot -m 0700 /data
+COPY --from=build /out/rustpilot /usr/local/bin/rustpilot
+COPY --from=build /out/web /usr/share/rustpilot/web
+
+ENV HOME=/home/rustpilot \
+    RUST_LOG=info
+USER 10001:10001
+WORKDIR /data
+EXPOSE 7878
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/rustpilot"]
+# NATS, the database and S3 come from the environment (RP_NATS_URL, RP_DATABASE_URL,
+# RP_S3_BUCKET, …): see docs/runbooks/cluster.md.
+CMD ["serve", "--bind", "0.0.0.0:7878", "--allow-remote", "--trust-proxy", \
+     "--data-dir", "/data", "--web-dir", "/usr/share/rustpilot/web"]

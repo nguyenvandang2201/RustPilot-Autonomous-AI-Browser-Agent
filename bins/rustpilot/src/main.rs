@@ -2,6 +2,7 @@
 //! `secret`, `audit`, `memory`, `gc` and `doctor`.
 
 mod admin;
+mod cluster_args;
 mod console;
 mod doctor;
 mod eval;
@@ -31,7 +32,7 @@ enum Command {
     /// Run a task suite and report the success rate.
     Eval(eval::EvalArgs),
     /// Serve the web UI and its API (http://127.0.0.1:7878).
-    Serve(serve::ServeArgs),
+    Serve(Box<serve::ServeArgs>),
     /// Check that this machine can run RustPilot (browser, writable folders, credentials).
     Doctor(doctor::DoctorArgs),
     /// List or delete the site hints learned from earlier runs.
@@ -51,24 +52,24 @@ enum Command {
     /// Check or export the audit log.
     #[command(subcommand)]
     Audit(admin::AuditCommand),
+    /// Back up the database, or take its schema back to an older release's.
+    #[command(subcommand)]
+    Db(admin::DbCommand),
 }
 
 fn main() -> ExitCode {
-    let mut filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     // The DevTools messages carry typed secrets and page contents.
     let log_cdp = std::env::var_os("RP_LOG_CDP").is_some_and(|v| v == "1");
-    if !log_cdp {
-        for d in rp_browser::QUIET_CDP_LOGS {
-            if let Ok(d) = d.parse() {
-                filter = filter.add_directive(d);
-            }
-        }
-    }
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+    let quiet: &[&str] = if log_cdp {
+        &[]
+    } else {
+        &rp_browser::QUIET_CDP_LOGS
+    };
+    let _telemetry = rp_telemetry::init("rustpilot", "warn", quiet);
+    rp_orchestrator::dist::trace_context::install(
+        Box::new(rp_telemetry::traceparent),
+        Box::new(rp_telemetry::adopt),
+    );
     if log_cdp {
         eprintln!(
             "warning: RP_LOG_CDP=1: DevTools messages are logged, including typed secrets and page contents"
@@ -97,10 +98,11 @@ fn main() -> ExitCode {
             Command::Run(args) => run::run(args).await,
             Command::Research(args) => research::research(args).await,
             Command::Eval(args) => eval::eval(args).await,
-            Command::Serve(args) => serve::serve(args).await,
+            Command::Serve(args) => serve::serve(*args).await,
             Command::User(cmd) => admin::user(cmd).await,
             Command::Token(cmd) => admin::token(cmd).await,
             Command::Audit(cmd) => admin::audit(cmd).await,
+            Command::Db(cmd) => admin::db(cmd).await,
             Command::Doctor(_) | Command::Memory(_) | Command::Gc(_) | Command::Secret(_) => {
                 Ok(true)
             }

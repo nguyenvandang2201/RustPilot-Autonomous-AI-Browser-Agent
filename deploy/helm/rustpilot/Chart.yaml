@@ -1,0 +1,8 @@
+apiVersion: v2
+name: rustpilot
+description: RustPilot in cluster mode - the server (API, web UI, coordinator) and autoscaled browser workers on NATS JetStream.
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.27.0-0"
+keywords: [browser-agent, nats, keda]

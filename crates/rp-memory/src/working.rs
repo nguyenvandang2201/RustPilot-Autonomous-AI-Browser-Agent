@@ -21,7 +21,7 @@ pub struct Finding {
     pub step: u32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingMemory {
     findings: Vec<Finding>,
 }

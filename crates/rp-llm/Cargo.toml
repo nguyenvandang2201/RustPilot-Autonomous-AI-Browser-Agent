@@ -21,6 +21,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 anthropic = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
 tokio.workspace = true
 wiremock.workspace = true
 

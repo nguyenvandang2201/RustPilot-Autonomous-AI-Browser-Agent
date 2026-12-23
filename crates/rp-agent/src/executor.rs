@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use rp_browser::{BatchReport, Lease, Session};
 use rp_core::ToolCall;
+use serde_json::Value;
 
 #[async_trait]
 pub trait Executor: Send + Sync {
@@ -25,6 +26,31 @@ pub trait Executor: Send + Sync {
     async fn source_page(&self) -> Option<(String, String)> {
         self.page().await
     }
+    /// The browser's state for a checkpoint (tabs, cookies, storage); `None` when there is
+    /// nothing to keep.
+    async fn export_state(&self) -> Option<Value> {
+        None
+    }
+    /// Brings this (new) browser to the state of a checkpoint.
+    async fn restore_state(&mut self, _state: &Value) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+async fn export_session(s: &Session) -> Option<Value> {
+    match s.export_state().await {
+        Ok(snap) => serde_json::to_value(snap).ok(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the browser state could not be read for a checkpoint");
+            None
+        }
+    }
+}
+
+async fn restore_session(s: &mut Session, state: &Value) -> Result<(), String> {
+    let snap: rp_browser::SessionSnapshot =
+        serde_json::from_value(state.clone()).map_err(|e| e.to_string())?;
+    s.restore_state(&snap).await.map_err(|e| e.to_string())
 }
 
 #[async_trait]
@@ -55,6 +81,14 @@ impl Executor for Session {
 
     async fn source_page(&self) -> Option<(String, String)> {
         self.active_page_safe().await
+    }
+
+    async fn export_state(&self) -> Option<Value> {
+        export_session(self).await
+    }
+
+    async fn restore_state(&mut self, state: &Value) -> Result<(), String> {
+        restore_session(self, state).await
     }
 }
 
@@ -88,6 +122,14 @@ impl Executor for Lease {
     async fn source_page(&self) -> Option<(String, String)> {
         self.active_page_safe().await
     }
+
+    async fn export_state(&self) -> Option<Value> {
+        export_session(self).await
+    }
+
+    async fn restore_state(&mut self, state: &Value) -> Result<(), String> {
+        restore_session(self, state).await
+    }
 }
 
 /// A boxed browser is a browser.
@@ -113,5 +155,13 @@ impl Executor for Box<dyn Executor> {
     }
     async fn source_page(&self) -> Option<(String, String)> {
         (**self).source_page().await
+    }
+
+    async fn export_state(&self) -> Option<Value> {
+        (**self).export_state().await
+    }
+
+    async fn restore_state(&mut self, state: &Value) -> Result<(), String> {
+        (**self).restore_state(state).await
     }
 }

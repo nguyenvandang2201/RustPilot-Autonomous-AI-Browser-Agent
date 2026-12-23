@@ -12,6 +12,8 @@ use rp_llm::LlmConfig;
 use rp_policy::{PolicyConfig, Vault};
 use rp_server::{AuthConfig, ChromeSource, ConfigLlm, POLICY_PROFILES, Server, ServerConfig};
 
+use crate::cluster_args::ClusterArgs;
+
 /// Where `trunk build` puts the web UI, relative to the repository.
 const DEFAULT_WEB_DIR: &str = "crates/rp-web/dist";
 
@@ -70,6 +72,51 @@ pub struct ServeArgs {
     /// Start Chrome without its sandbox (needed as root, in containers and on CI).
     #[arg(long, env = "RP_CHROME_NO_SANDBOX", value_parser = clap::builder::FalseyValueParser::new())]
     pub no_sandbox: bool,
+    /// Cluster mode: queue tasks on NATS for `rp-worker`s instead of running them here.
+    #[command(flatten)]
+    pub cluster: ClusterArgs,
+    /// The database: `postgres://user@host/db` (password in the URL or PGPASSWORD) or
+    /// `sqlite://path`. Default: SQLite in --data-dir.
+    #[arg(long, env = "RP_DATABASE_URL", hide_env_values = true)]
+    pub database_url: Option<String>,
+    /// Keep screenshots and reports in this S3 bucket instead of --data-dir (keys in
+    /// RP_S3_ACCESS_KEY and RP_S3_SECRET_KEY).
+    #[arg(long, env = "RP_S3_BUCKET")]
+    pub s3_bucket: Option<String>,
+    /// An S3-compatible server (MinIO…); default: AWS S3 in --s3-region.
+    #[arg(long, env = "RP_S3_ENDPOINT", requires = "s3_bucket")]
+    pub s3_endpoint: Option<String>,
+    #[arg(long, env = "RP_S3_REGION", default_value = "us-east-1")]
+    pub s3_region: String,
+    /// Put before every object name, e.g. `rustpilot/`.
+    #[arg(long, env = "RP_S3_PREFIX", default_value = "")]
+    pub s3_prefix: String,
+}
+
+/// The S3 bucket of `args`, if one is given.
+async fn s3_blobs(args: &ServeArgs) -> anyhow::Result<Option<Arc<dyn rp_store::Blobs>>> {
+    let Some(bucket) = args.s3_bucket.clone() else {
+        return Ok(None);
+    };
+    let key = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .with_context(|| format!("--s3-bucket needs {name}"))
+    };
+    let blobs = rp_store::S3Blobs::new(rp_store::S3Config {
+        endpoint: args.s3_endpoint.clone(),
+        region: args.s3_region.clone(),
+        bucket: bucket.clone(),
+        prefix: args.s3_prefix.clone(),
+        access_key: key("RP_S3_ACCESS_KEY")?,
+        secret_key: key("RP_S3_SECRET_KEY")?,
+    })?;
+    blobs
+        .ensure_bucket()
+        .await
+        .with_context(|| format!("opening the S3 bucket {bucket}"))?;
+    Ok(Some(Arc::new(blobs)))
 }
 
 pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
@@ -148,6 +195,17 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
         eprintln!("secrets vault: {} secret(s)", vault.list().len());
         config.secrets = Some(Arc::new(vault));
     }
+    config.database_url = args.database_url.clone();
+    config.blobs = s3_blobs(&args).await?;
+    if let Some(cluster) = args.cluster.config("rustpilot-serve")? {
+        let url = cluster.url.clone();
+        config.cluster = Some(
+            rp_orchestrator::dist::Cluster::connect(&cluster)
+                .await
+                .with_context(|| format!("connecting to NATS at {url}"))?,
+        );
+        eprintln!("cluster mode: tasks are queued on {url} for the workers");
+    }
     let tls_config = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => {
             Some(rp_server::tls::load_config(cert, key).map_err(anyhow::Error::msg)?)
@@ -174,7 +232,10 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
         Arc::new(ChromeSource::new(chrome)),
     )
     .await
-    .with_context(|| format!("opening {}", args.data_dir.display()))?;
+    .with_context(|| match &args.database_url {
+        Some(url) => format!("opening the database {}", rp_server::redact_url(url)),
+        None => format!("opening {}", args.data_dir.display()),
+    })?;
 
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
@@ -191,9 +252,14 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<bool> {
             args.data_dir.display()
         );
     }
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
-        eprintln!("stopping: cancelling running tasks…");
+    let clustered = args.cluster.nats_url.is_some();
+    let stop = async move {
+        crate::cluster_args::stopped().await;
+        if clustered {
+            eprintln!("stopping: the workers keep running the tasks…");
+        } else {
+            eprintln!("stopping: cancelling running tasks…");
+        }
     };
     match tls_config {
         Some(t) => server.serve_tls(listener, t, stop).await?,

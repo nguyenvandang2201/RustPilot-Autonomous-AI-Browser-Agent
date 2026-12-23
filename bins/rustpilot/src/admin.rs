@@ -6,7 +6,7 @@
 //! are never taken as arguments, which would leave them in the shell history.
 
 use std::io::{IsTerminal as _, Read as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand};
@@ -21,6 +21,9 @@ pub struct DataDir {
     /// The server's data folder.
     #[arg(long, default_value = "rustpilot-data")]
     pub data_dir: PathBuf,
+    /// The server's database, when it is not SQLite in --data-dir (`postgres://…`).
+    #[arg(long, env = "RP_DATABASE_URL", hide_env_values = true)]
+    pub database_url: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,6 +121,30 @@ pub enum AuditCommand {
     Export(DataDir),
 }
 
+#[derive(Debug, Subcommand)]
+pub enum DbCommand {
+    /// Copy the SQLite database and the stored files while the server runs; the copy opens
+    /// as a data folder. PostgreSQL is backed up with pg_dump (docs/runbooks/backup.md).
+    Backup {
+        /// A folder that has no backup in it yet.
+        to: PathBuf,
+        #[command(flatten)]
+        dir: DataDir,
+    },
+    /// Take the schema back to an older release's (`rustpilot db downgrade --to 2`), before
+    /// running that release. Stop the server first: what the newer schema added is deleted.
+    Downgrade {
+        /// The migration to keep (1, 2, …; 0 removes every table).
+        #[arg(long)]
+        to: i64,
+        /// Confirm that the data in the removed tables and columns may be lost.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        dir: DataDir,
+    },
+}
+
 fn parse_role(s: &str) -> Result<Role, String> {
     Role::parse(s).ok_or_else(|| format!("unknown role `{s}` (viewer, operator, admin)"))
 }
@@ -158,10 +185,18 @@ fn new_password() -> anyhow::Result<SecretString> {
     Ok(p)
 }
 
-async fn open(dir: &Path) -> anyhow::Result<Store> {
-    Store::open(dir)
-        .await
-        .with_context(|| format!("opening {}", dir.display()))
+async fn open(dir: &DataDir) -> anyhow::Result<Store> {
+    match &dir.database_url {
+        Some(url) => {
+            let blobs = rp_store::LocalBlobs::new(dir.data_dir.join("artifacts"))?;
+            Store::connect(url, std::sync::Arc::new(blobs))
+                .await
+                .with_context(|| format!("opening {}", rp_server::redact_url(url)))
+        }
+        None => Store::open(&dir.data_dir)
+            .await
+            .with_context(|| format!("opening {}", dir.data_dir.display())),
+    }
 }
 
 pub async fn user(cmd: UserCommand) -> anyhow::Result<bool> {
@@ -170,7 +205,7 @@ pub async fn user(cmd: UserCommand) -> anyhow::Result<bool> {
             if !valid_username(&name) {
                 bail!("a user name has 1–64 letters, digits, `.`, `_` or `-`");
             }
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             if store.user(&name).await?.is_some() {
                 bail!("there is already a user `{name}`");
             }
@@ -189,7 +224,7 @@ pub async fn user(cmd: UserCommand) -> anyhow::Result<bool> {
             println!("Created {name} with the {} role.", role.as_str());
         }
         UserCommand::List(dir) => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             let users = store.users().await?;
             if users.is_empty() {
                 println!("No users. Create one with `rustpilot user add <name> --role admin`.");
@@ -200,7 +235,7 @@ pub async fn user(cmd: UserCommand) -> anyhow::Result<bool> {
             }
         }
         UserCommand::Passwd { name, dir } => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             if store.user(&name).await?.is_none() {
                 bail!("there is no user `{name}`");
             }
@@ -213,7 +248,7 @@ pub async fn user(cmd: UserCommand) -> anyhow::Result<bool> {
             println!("Changed the password of {name}; their sessions have ended.");
         }
         UserCommand::Role { name, role, dir } => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             if !store.set_role(&name, role).await? {
                 bail!("there is no user `{name}`");
             }
@@ -229,7 +264,7 @@ pub async fn user(cmd: UserCommand) -> anyhow::Result<bool> {
             println!("{name} now has the {} role.", role.as_str());
         }
         UserCommand::Remove { name, dir } => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             if !store.delete_user(&name).await? {
                 bail!("there is no user `{name}`");
             }
@@ -250,7 +285,7 @@ pub async fn token(cmd: TokenCommand) -> anyhow::Result<bool> {
             role,
             dir,
         } => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             let Some(u) = store.user(&user).await? else {
                 bail!("there is no user `{user}`");
             };
@@ -294,13 +329,13 @@ pub async fn token(cmd: TokenCommand) -> anyhow::Result<bool> {
             println!("{secret}");
         }
         TokenCommand::List(dir) => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             for t in store.tokens(None).await? {
                 println!("{}\t{}\t{}\t{}", t.id, t.username, t.role.as_str(), t.name);
             }
         }
         TokenCommand::Revoke { id, dir } => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             if !store.revoke_token(&id, None, now_ms()).await? {
                 bail!("there is no live token `{id}`");
             }
@@ -368,7 +403,7 @@ pub fn secret(cmd: SecretCommand) -> anyhow::Result<bool> {
 pub async fn audit(cmd: AuditCommand) -> anyhow::Result<bool> {
     match cmd {
         AuditCommand::Verify(dir) => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             match store.verify_audit().await? {
                 None => {
                     println!("The audit log is intact.");
@@ -381,7 +416,7 @@ pub async fn audit(cmd: AuditCommand) -> anyhow::Result<bool> {
             }
         }
         AuditCommand::Export(dir) => {
-            let store = open(&dir.data_dir).await?;
+            let store = open(&dir).await?;
             println!("id,ts_ms,actor,action,task_id,detail");
             let mut after = 0;
             loop {
@@ -394,6 +429,39 @@ pub async fn audit(cmd: AuditCommand) -> anyhow::Result<bool> {
                     return Ok(true);
                 }
             }
+        }
+    }
+}
+
+pub async fn db(cmd: DbCommand) -> anyhow::Result<bool> {
+    match cmd {
+        DbCommand::Backup { to, dir } => {
+            let store = open(&dir).await?;
+            store
+                .backup(&to)
+                .await
+                .with_context(|| format!("backing up to {}", to.display()))?;
+            println!(
+                "Backed up schema {} to {}. To restore, stop the server and use that folder as --data-dir.",
+                store.schema_version().await?,
+                to.display()
+            );
+            Ok(true)
+        }
+        DbCommand::Downgrade { to, yes, dir } => {
+            if !yes {
+                bail!(
+                    "this deletes what migrations after {to} added; back up first, then add --yes"
+                );
+            }
+            let store = open(&dir).await?;
+            let from = store.schema_version().await?;
+            store.downgrade(to).await?;
+            println!(
+                "Schema taken from {from} back to {}.",
+                store.schema_version().await?
+            );
+            Ok(true)
         }
     }
 }

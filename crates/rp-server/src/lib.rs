@@ -14,8 +14,10 @@
 mod approvals;
 mod audit;
 pub mod auth;
+mod cluster;
 mod error;
 mod hub;
+mod metrics;
 mod openapi;
 mod rate;
 mod research;
@@ -107,6 +109,12 @@ pub struct ServerConfig {
     pub secrets: Option<Arc<dyn Secrets>>,
     /// How research tasks run.
     pub research: ResearchSettings,
+    /// Cluster mode: tasks are queued for workers on NATS instead of run here.
+    pub cluster: Option<rp_orchestrator::dist::Cluster>,
+    /// The database (`postgres://…` or `sqlite://…`); `None`: SQLite in `data_dir`.
+    pub database_url: Option<String>,
+    /// Where stored files go (S3); `None`: `data_dir/artifacts`.
+    pub blobs: Option<Arc<dyn rp_store::Blobs>>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -123,6 +131,12 @@ impl std::fmt::Debug for ServerConfig {
             .field("policy_profiles", &self.policy_profiles)
             .field("secrets", &self.secrets.is_some())
             .field("research", &self.research)
+            .field("cluster", &self.cluster.is_some())
+            .field(
+                "database",
+                &self.database_url.as_ref().map(|u| redact_url(u)),
+            )
+            .field("blobs", &self.blobs)
             .finish_non_exhaustive()
     }
 }
@@ -143,7 +157,23 @@ impl ServerConfig {
             policy_profiles: POLICY_PROFILES.iter().map(|p| (*p).to_owned()).collect(),
             secrets: None,
             research: ResearchSettings::default(),
+            cluster: None,
+            database_url: None,
+            blobs: None,
         }
+    }
+}
+
+/// A database URL without its password.
+#[must_use]
+pub fn redact_url(url: &str) -> String {
+    match (url.find("://"), url.rfind('@')) {
+        (Some(scheme), Some(at)) if at > scheme => {
+            let user_pass = &url[scheme + 3..at];
+            let user = user_pass.split(':').next().unwrap_or("");
+            format!("{}{user}:***{}", &url[..scheme + 3], &url[at..])
+        }
+        _ => url.to_owned(),
     }
 }
 
@@ -178,15 +208,28 @@ impl Server {
         browsers: Arc<dyn BrowserSource>,
     ) -> Result<Self, ServerError> {
         std::fs::create_dir_all(&config.data_dir)?;
-        let store = Store::open(&config.data_dir).await?;
-        let interrupted = store
-            .fail_unfinished("the server stopped while the task was running", now_ms())
-            .await?;
-        if !interrupted.is_empty() {
-            tracing::warn!(
-                "{} task(s) left unfinished by the last run are marked interrupted",
-                interrupted.len()
-            );
+        let store = match &config.database_url {
+            Some(url) => {
+                let blobs: Arc<dyn rp_store::Blobs> = match config.blobs.clone() {
+                    Some(b) => b,
+                    None => Arc::new(rp_store::LocalBlobs::new(
+                        config.data_dir.join("artifacts"),
+                    )?),
+                };
+                Store::connect(url, blobs).await?
+            }
+            None => Store::open(&config.data_dir).await?,
+        };
+        if config.cluster.is_none() {
+            let interrupted = store
+                .fail_unfinished("the server stopped while the task was running", now_ms())
+                .await?;
+            if !interrupted.is_empty() {
+                tracing::warn!(
+                    "{} task(s) left unfinished by the last run are marked interrupted",
+                    interrupted.len()
+                );
+            }
         }
         if config.auth.required && store.count_users().await? == 0 {
             tracing::warn!(
@@ -242,6 +285,13 @@ impl Server {
             runs_dir,
             Arc::clone(&config),
         ));
+        if let Some(cluster) = &config.cluster {
+            cluster::start(&runner, cluster);
+            let n = runner.reattach(cluster).await?;
+            if n > 0 {
+                tracing::info!("following {n} task(s) queued or running on the workers");
+            }
+        }
         let limits = Arc::new(rate::Limits::new(&config.rate));
         Ok(Self {
             state: AppState {
@@ -376,6 +426,12 @@ impl Server {
     /// Cancels the running tasks, waits for their events to be stored and closes the store.
     pub async fn shutdown(&self) {
         self.state.runner.shutdown().await;
+        if self.state.config.cluster.is_some() {
+            // Workers keep running the tasks; what they send waits in NATS.
+            self.state.hub.flush().await;
+            self.state.store.close().await;
+            return;
+        }
         // The runs end within a step once cancelled; give them a moment to record it.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.state.hub.live_tasks() > 0 && tokio::time::Instant::now() < deadline {

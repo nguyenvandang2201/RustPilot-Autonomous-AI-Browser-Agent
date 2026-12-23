@@ -57,6 +57,39 @@ Nếu Chrome không khởi động được, log có dòng `No usable sandbox`. 
 - `ANTHROPIC_API_KEY` và `RP_VAULT_PASSPHRASE` được truyền từ môi trường của máy chủ. Đừng ghi chúng vào `compose.yaml` hay file `.env` nằm trong repo.
 - Kho secret (`rustpilot secret set … --vault /data/secrets.vault`) nằm trong volume. Khi chạy server, thêm `--vault /data/secrets.vault` vào `command`.
 
-## Chưa kiểm chứng
+## Chạy dạng cụm
 
-Image và profile seccomp được viết ở Phase 4 nhưng chưa build và chạy thử: máy phát triển (WSL) không có Docker. Cần chạy thử trên máy có Docker trước khi dùng thật.
+Ngoài image một máy (`Dockerfile`) còn hai image cho chế độ cụm:
+
+| Image | Dockerfile | Gồm |
+|---|---|---|
+| `rustpilot-server` | `Dockerfile.server` | `rustpilot` và giao diện web; không có trình duyệt. Chạy `serve --trust-proxy` |
+| `rustpilot-worker` | `Dockerfile.worker` | `rp-worker` và Chromium, font tiếng Việt và CJK; health và metrics ở `:9090` |
+
+`compose.cluster.yaml` dựng NATS (JetStream, `max_payload` 8 MB), Postgres, server và worker:
+
+```sh
+export RP_CHECKPOINT_KEY=$(head -c32 /dev/urandom | base64)   # giống nhau cho mọi worker
+export ANTHROPIC_API_KEY=…
+docker compose -f deploy/docker/compose.cluster.yaml up -d --build --scale worker=2
+docker compose -f deploy/docker/compose.cluster.yaml run --rm server user add admin --role admin --data-dir /data
+```
+
+Worker dùng cùng các thiết lập an toàn như image một máy:
+
+- user 10001;
+- `cap_drop: ALL`;
+- filesystem chỉ đọc;
+- profile seccomp ở trên;
+- `shm_size: 1gb`.
+
+`stop_grace_period: 150s` cho worker thời gian drain: 120 giây cho task đang chạy, còn lại để chuyển task chưa xong sang worker khác.
+
+Thiết lập cho môi trường thật (Kubernetes, NATS 3 node, S3): [docs/runbooks/cluster.md](../../docs/runbooks/cluster.md).
+
+## Kiểm chứng
+
+- Máy phát triển (WSL) không có Docker, nên image chưa được build tại máy.
+- Job `docker` trong CI build cả ba image và chạy thử binary trong từng image.
+- Workflow phát hành quét lỗ hổng bằng Trivy trước khi đẩy image.
+- Chưa chạy thử sandbox của Chrome trong container (profile seccomp và user namespace của máy chủ). Cần làm trên một máy có Docker trước khi dùng thật: chạy một task, rồi kiểm tra log worker (`docker compose -f deploy/docker/compose.cluster.yaml logs worker`) không có `No usable sandbox`.

@@ -81,6 +81,7 @@ impl LlmSource for Routed {
                 model: "scripted".into(),
                 effort: Some("low".into()),
                 max_tokens: 1000,
+                ..Default::default()
             },
             judge: None,
             features: Default::default(),

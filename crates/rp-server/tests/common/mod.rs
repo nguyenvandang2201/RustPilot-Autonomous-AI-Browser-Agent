@@ -208,6 +208,7 @@ impl LlmSource for Scripts {
                 model: "scripted".into(),
                 effort: None,
                 max_tokens: 1000,
+                ..Default::default()
             },
             judge: None,
             features: Default::default(),

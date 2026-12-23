@@ -31,7 +31,8 @@ pub use live::{LiveFrame, LiveView, Mark};
 pub use pool::{BrowserPool, Lease, PoolConfig, PoolStats};
 pub use procmem::process_memory_mb;
 pub use session::{
-    ApprovalNote, BatchReport, InjectionNote, Session, SessionFeatures, SessionOptions, VisionMode,
+    ApprovalNote, BatchReport, InjectionNote, OriginStorage, Session, SessionFeatures,
+    SessionOptions, SessionSnapshot, VisionMode,
 };
 pub use takeover::TakeoverHandle;
 

@@ -4,14 +4,20 @@
 //! On top of these: sub-agents ([`crew`], the `spawn_subagent` tool in [`subagent`]), the
 //! research pipeline ([`research`]) and robots.txt with per-domain rate limits on every
 //! navigation ([`polite`]).
+//!
+//! Cluster mode ([`dist`]): workers on other machines take tasks from NATS JetStream and
+//! resume a task from its checkpoint when its worker dies. [`runtime`] holds what the server
+//! and the workers share to run a task.
 
 pub mod budget;
 pub mod crew;
 pub mod dag;
+pub mod dist;
 pub mod polite;
 pub mod queue;
 pub mod quota;
 pub mod research;
+pub mod runtime;
 pub mod scheduler;
 pub mod subagent;
 pub mod supervisor;

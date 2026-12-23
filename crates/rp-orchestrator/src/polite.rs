@@ -247,6 +247,14 @@ impl<E: Executor> Executor for PoliteExecutor<E> {
     async fn source_page(&self) -> Option<(String, String)> {
         self.inner.source_page().await
     }
+
+    async fn export_state(&self) -> Option<serde_json::Value> {
+        self.inner.export_state().await
+    }
+
+    async fn restore_state(&mut self, state: &serde_json::Value) -> Result<(), String> {
+        self.inner.restore_state(state).await
+    }
 }
 
 #[cfg(test)]

@@ -100,3 +100,120 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit --deny warnings
+
+  cluster:
+    name: cluster tests (NATS, Postgres, S3)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rp
+          POSTGRES_PASSWORD: rp
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U rp" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      # NATS needs `-js` and the S3 server a command line, which `services:` cannot pass:
+      # both run from their release binaries.
+      NATS_VERSION: v2.15.4
+      VERSITYGW_VERSION: v1.12.0
+      # Throwaway credentials of the services started below, not secrets.
+      RP_TEST_NATS_URL: nats://127.0.0.1:4222
+      RP_TEST_PG_URL: postgres://rp:rp@127.0.0.1:5432/postgres
+      RP_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      RP_TEST_S3_ACCESS_KEY: rp-ci
+      RP_TEST_S3_SECRET_KEY: rp-ci-secret
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Start NATS (JetStream) and an S3 server
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          svc="$RUNNER_TEMP/svc" && mkdir -p "$svc/js" "$svc/s3" && cd "$svc"
+          gh release download "$NATS_VERSION" --repo nats-io/nats-server \
+            --pattern "nats-server-$NATS_VERSION-linux-amd64.tar.gz"
+          gh release download "$VERSITYGW_VERSION" --repo versity/versitygw \
+            --pattern "versitygw_${VERSITYGW_VERSION}_Linux_x86_64.tar.gz"
+          for f in *.tar.gz; do tar xzf "$f"; done
+          nats=$(find . -name nats-server -type f | head -1)
+          vgw=$(find . -name versitygw -type f | head -1)
+          nohup "$nats" -js -sd "$svc/js" -p 4222 > nats.log 2>&1 &
+          ROOT_ACCESS_KEY="$RP_TEST_S3_ACCESS_KEY" ROOT_SECRET_KEY="$RP_TEST_S3_SECRET_KEY" \
+            nohup "$vgw" --port :9000 posix "$svc/s3" > s3.log 2>&1 &
+          for _ in $(seq 30); do
+            if nc -z 127.0.0.1 4222 && curl -s -o /dev/null http://127.0.0.1:9000/; then exit 0; fi
+            sleep 1
+          done
+          cat nats.log s3.log; exit 1
+      - name: Store on Postgres and S3; queue, workers and server on NATS
+        run: cargo nextest run --locked -p rp-store -p rp-orchestrator -p rp-server
+      - name: Load and chaos test (200 tasks, 4 workers, one killed and one drained)
+        run: cargo nextest run --locked -p rp-server --test cluster_load --run-ignored only --no-capture
+      - name: Service logs
+        if: failure()
+        run: tail -n 100 "$RUNNER_TEMP"/svc/*.log
+
+  helm:
+    name: helm chart and alert rules
+    runs-on: ubuntu-24.04
+    env:
+      PROMETHEUS_VERSION: v3.17.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - run: helm lint deploy/helm/rustpilot --strict --set secrets.existingSecret=ci
+      - name: Render with every option on
+        run: >-
+          helm template ci deploy/helm/rustpilot
+          --set secrets.existingSecret=ci --set nats.namespace=ci
+          --set worker.egressProxy=http://proxy:3128 --set otlpEndpoint=http://otel:4318
+          --set monitoring.enabled=true
+          > /dev/null
+      - name: The chart's alert rules are deploy/observability's
+        run: cmp deploy/observability/alerts.yaml deploy/helm/rustpilot/files/alerts.yaml
+      - name: Alert rules check and pass their tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${PROMETHEUS_VERSION#v}"
+          gh release download "$PROMETHEUS_VERSION" --repo prometheus/prometheus \
+            --pattern "prometheus-$v.linux-amd64.tar.gz" --dir "$RUNNER_TEMP"
+          tar xzf "$RUNNER_TEMP/prometheus-$v.linux-amd64.tar.gz" -C "$RUNNER_TEMP"
+          promtool="$RUNNER_TEMP/prometheus-$v.linux-amd64/promtool"
+          "$promtool" check rules deploy/observability/alerts.yaml
+          (cd deploy/observability && "$promtool" test rules alerts.test.yaml)
+          python3 -m json.tool deploy/observability/grafana-dashboard.json > /dev/null
+
+  docker:
+    name: docker image (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: single, file: deploy/docker/Dockerfile }
+          - { image: server, file: deploy/docker/Dockerfile.server }
+          - { image: worker, file: deploy/docker/Dockerfile.worker }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          tags: rustpilot-${{ matrix.image }}:ci
+          load: true
+          push: false
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - name: The binary in the image runs
+        run: docker run --rm rustpilot-${{ matrix.image }}:ci --help

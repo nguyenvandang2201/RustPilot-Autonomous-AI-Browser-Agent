@@ -68,7 +68,7 @@ fn role_of(s: &str) -> Role {
     Role::parse(s).unwrap_or(Role::Viewer)
 }
 
-fn user_of(r: &sqlx::sqlite::SqliteRow) -> Result<UserRecord> {
+fn user_of(r: &sqlx::any::AnyRow) -> Result<UserRecord> {
     Ok(UserRecord {
         username: r.try_get("username")?,
         password_hash: r.try_get("password_hash")?,
@@ -78,7 +78,7 @@ fn user_of(r: &sqlx::sqlite::SqliteRow) -> Result<UserRecord> {
     })
 }
 
-fn entry_of(r: &sqlx::sqlite::SqliteRow) -> Result<AuditEntry> {
+fn entry_of(r: &sqlx::any::AnyRow) -> Result<AuditEntry> {
     Ok(AuditEntry {
         id: r.try_get("id")?,
         ts_ms: u64_of(r.try_get("ts_ms")?),
@@ -129,56 +129,62 @@ impl Store {
         role: Role,
         created_ms: u64,
     ) -> Result<bool> {
-        let done = sqlx::query(
-            "INSERT INTO users (username, password_hash, role, created_ms) VALUES (?, ?, ?, ?) \
+        let done = self
+            .q(
+                "INSERT INTO users (username, password_hash, role, created_ms) VALUES (?, ?, ?, ?) \
              ON CONFLICT (username) DO NOTHING",
-        )
-        .bind(username)
-        .bind(password_hash)
-        .bind(role.as_str())
-        .bind(i64_of(created_ms))
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(username)
+            .bind(password_hash)
+            .bind(role.as_str())
+            .bind(i64_of(created_ms))
+            .execute(&self.pool)
+            .await?;
         Ok(done.rows_affected() == 1)
     }
 
     pub async fn user(&self, username: &str) -> Result<Option<UserRecord>> {
-        let row = sqlx::query(
-            "SELECT username, password_hash, role, created_ms, disabled FROM users \
+        let row = self
+            .q(
+                "SELECT username, password_hash, role, created_ms, disabled FROM users \
              WHERE username = ?",
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await?;
+            )
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await?;
         row.as_ref().map(user_of).transpose()
     }
 
     pub async fn users(&self) -> Result<Vec<UserRecord>> {
-        let rows = sqlx::query(
-            "SELECT username, password_hash, role, created_ms, disabled FROM users \
+        let rows = self
+            .q(
+                "SELECT username, password_hash, role, created_ms, disabled FROM users \
              ORDER BY username",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(user_of).collect()
     }
 
     pub async fn count_users(&self) -> Result<u64> {
-        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        let n: i64 = self
+            .q("SELECT COUNT(*) FROM users")
             .fetch_one(&self.pool)
-            .await?;
+            .await?
+            .try_get(0)?;
         Ok(u64_of(n))
     }
 
     /// Changes the password and ends the user's sessions. False when there is no such user.
     pub async fn set_password(&self, username: &str, password_hash: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let done = sqlx::query("UPDATE users SET password_hash = ? WHERE username = ?")
+        let done = self
+            .q("UPDATE users SET password_hash = ? WHERE username = ?")
             .bind(password_hash)
             .bind(username)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM sessions WHERE username = ?")
+        self.q("DELETE FROM sessions WHERE username = ?")
             .bind(username)
             .execute(&mut *tx)
             .await?;
@@ -188,7 +194,8 @@ impl Store {
 
     /// Changes the role. Tokens keep theirs but never act above the user's.
     pub async fn set_role(&self, username: &str, role: Role) -> Result<bool> {
-        let done = sqlx::query("UPDATE users SET role = ? WHERE username = ?")
+        let done = self
+            .q("UPDATE users SET role = ? WHERE username = ?")
             .bind(role.as_str())
             .bind(username)
             .execute(&self.pool)
@@ -203,9 +210,10 @@ impl Store {
             "DELETE FROM sessions WHERE username = ?",
             "DELETE FROM api_tokens WHERE username = ?",
         ] {
-            sqlx::query(sql).bind(username).execute(&mut *tx).await?;
+            self.q(sql).bind(username).execute(&mut *tx).await?;
         }
-        let done = sqlx::query("DELETE FROM users WHERE username = ?")
+        let done = self
+            .q("DELETE FROM users WHERE username = ?")
             .bind(username)
             .execute(&mut *tx)
             .await?;
@@ -223,7 +231,7 @@ impl Store {
         now_ms: u64,
         expires_ms: u64,
     ) -> Result<()> {
-        sqlx::query(
+        self.q(
             "INSERT INTO sessions (id_sha256, username, csrf_token, created_ms, expires_ms, \
              last_seen_ms) VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -240,17 +248,16 @@ impl Store {
 
     /// The live session with this id hash, if its user still exists and is enabled.
     pub async fn session(&self, id_sha256: &str, now_ms: u64) -> Result<Option<Principal>> {
-        let row = sqlx::query(
-            "SELECT s.username, s.csrf_token, u.role FROM sessions s \
+        let row = self
+            .q("SELECT s.username, s.csrf_token, u.role FROM sessions s \
              JOIN users u ON u.username = s.username \
-             WHERE s.id_sha256 = ? AND s.expires_ms > ? AND u.disabled = 0",
-        )
-        .bind(id_sha256)
-        .bind(i64_of(now_ms))
-        .fetch_optional(&self.pool)
-        .await?;
+             WHERE s.id_sha256 = ? AND s.expires_ms > ? AND u.disabled = 0")
+            .bind(id_sha256)
+            .bind(i64_of(now_ms))
+            .fetch_optional(&self.pool)
+            .await?;
         let Some(r) = row else { return Ok(None) };
-        sqlx::query("UPDATE sessions SET last_seen_ms = ? WHERE id_sha256 = ?")
+        self.q("UPDATE sessions SET last_seen_ms = ? WHERE id_sha256 = ?")
             .bind(i64_of(now_ms))
             .bind(id_sha256)
             .execute(&self.pool)
@@ -264,7 +271,7 @@ impl Store {
     }
 
     pub async fn delete_session(&self, id_sha256: &str) -> Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE id_sha256 = ?")
+        self.q("DELETE FROM sessions WHERE id_sha256 = ?")
             .bind(id_sha256)
             .execute(&self.pool)
             .await?;
@@ -273,7 +280,8 @@ impl Store {
 
     /// Removes expired sessions; returns how many.
     pub async fn delete_expired_sessions(&self, now_ms: u64) -> Result<u64> {
-        let done = sqlx::query("DELETE FROM sessions WHERE expires_ms <= ?")
+        let done = self
+            .q("DELETE FROM sessions WHERE expires_ms <= ?")
             .bind(i64_of(now_ms))
             .execute(&self.pool)
             .await?;
@@ -283,7 +291,7 @@ impl Store {
     // ---- API tokens --------------------------------------------------------------------
 
     pub async fn create_token(&self, t: &NewToken<'_>) -> Result<()> {
-        sqlx::query(
+        self.q(
             "INSERT INTO api_tokens (id, name, username, role, token_sha256, created_ms) \
              VALUES (?, ?, ?, ?, ?, ?)",
         )
@@ -300,17 +308,18 @@ impl Store {
 
     /// The principal of a live token; marks it used.
     pub async fn token(&self, token_sha256: &str, now_ms: u64) -> Result<Option<Principal>> {
-        let row = sqlx::query(
-            "SELECT t.id, t.name, t.username, t.role, u.role AS user_role FROM api_tokens t \
+        let row = self
+            .q(
+                "SELECT t.id, t.name, t.username, t.role, u.role AS user_role FROM api_tokens t \
              JOIN users u ON u.username = t.username \
              WHERE t.token_sha256 = ? AND t.revoked_ms IS NULL AND u.disabled = 0",
-        )
-        .bind(token_sha256)
-        .fetch_optional(&self.pool)
-        .await?;
+            )
+            .bind(token_sha256)
+            .fetch_optional(&self.pool)
+            .await?;
         let Some(r) = row else { return Ok(None) };
         let id: String = r.try_get("id")?;
-        sqlx::query("UPDATE api_tokens SET last_used_ms = ? WHERE id = ?")
+        self.q("UPDATE api_tokens SET last_used_ms = ? WHERE id = ?")
             .bind(i64_of(now_ms))
             .bind(&id)
             .execute(&self.pool)
@@ -328,14 +337,15 @@ impl Store {
 
     /// Live tokens, of one user or of everyone.
     pub async fn tokens(&self, username: Option<&str>) -> Result<Vec<TokenInfo>> {
-        let rows = sqlx::query(
-            "SELECT id, name, username, role, created_ms, last_used_ms FROM api_tokens \
+        let rows = self
+            .q(
+                "SELECT id, name, username, role, created_ms, last_used_ms FROM api_tokens \
              WHERE revoked_ms IS NULL AND (? IS NULL OR username = ?) ORDER BY created_ms",
-        )
-        .bind(username)
-        .bind(username)
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .bind(username)
+            .bind(username)
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter()
             .map(|r| {
                 Ok(TokenInfo {
@@ -358,16 +368,17 @@ impl Store {
         username: Option<&str>,
         now_ms: u64,
     ) -> Result<bool> {
-        let done = sqlx::query(
-            "UPDATE api_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL \
+        let done = self
+            .q(
+                "UPDATE api_tokens SET revoked_ms = ? WHERE id = ? AND revoked_ms IS NULL \
              AND (? IS NULL OR username = ?)",
-        )
-        .bind(i64_of(now_ms))
-        .bind(id)
-        .bind(username)
-        .bind(username)
-        .execute(&self.pool)
-        .await?;
+            )
+            .bind(i64_of(now_ms))
+            .bind(id)
+            .bind(username)
+            .bind(username)
+            .execute(&self.pool)
+            .await?;
         Ok(done.rows_affected() == 1)
     }
 
@@ -401,19 +412,20 @@ impl Store {
                 detail: detail.to_owned(),
             };
             let hash = audit_hash(&prev_hash, &entry);
-            let done = sqlx::query(
-                "INSERT INTO audit_log (id, ts_ms, actor, action, task_id, detail, hash) \
+            let done = self
+                .q(
+                    "INSERT INTO audit_log (id, ts_ms, actor, action, task_id, detail, hash) \
                  VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
-            )
-            .bind(entry.id)
-            .bind(i64_of(ts_ms))
-            .bind(actor)
-            .bind(action)
-            .bind(task_id)
-            .bind(detail)
-            .bind(&hash)
-            .execute(&self.pool)
-            .await?;
+                )
+                .bind(entry.id)
+                .bind(i64_of(ts_ms))
+                .bind(actor)
+                .bind(action)
+                .bind(task_id)
+                .bind(detail)
+                .bind(&hash)
+                .execute(&self.pool)
+                .await?;
             if done.rows_affected() == 1 {
                 *last = Some((entry.id, hash));
                 return Ok(entry.id);
@@ -428,7 +440,8 @@ impl Store {
     }
 
     async fn last_audit(&self) -> Result<(i64, String)> {
-        let row = sqlx::query("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1")
+        let row = self
+            .q("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1")
             .fetch_optional(&self.pool)
             .await?;
         Ok(match row {
@@ -445,16 +458,17 @@ impl Store {
         limit: u32,
     ) -> Result<AuditPage> {
         let limit = limit.clamp(1, 1000);
-        let rows = sqlx::query(
-            "SELECT id, ts_ms, actor, action, task_id, detail FROM audit_log \
+        let rows = self
+            .q(
+                "SELECT id, ts_ms, actor, action, task_id, detail FROM audit_log \
              WHERE (? IS NULL OR task_id = ?) AND id < ? ORDER BY id DESC LIMIT ?",
-        )
-        .bind(task_id)
-        .bind(task_id)
-        .bind(before.unwrap_or(i64::MAX))
-        .bind(i64::from(limit) + 1)
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .bind(task_id)
+            .bind(task_id)
+            .bind(before.unwrap_or(i64::MAX))
+            .bind(i64::from(limit) + 1)
+            .fetch_all(&self.pool)
+            .await?;
         let mut entries = rows.iter().map(entry_of).collect::<Result<Vec<_>>>()?;
         let next_before = if entries.len() > limit as usize {
             entries.truncate(limit as usize);
@@ -470,14 +484,15 @@ impl Store {
 
     /// Oldest first, from `after` on (for exports).
     pub async fn audit_after(&self, after: i64, limit: u32) -> Result<Vec<AuditEntry>> {
-        let rows = sqlx::query(
-            "SELECT id, ts_ms, actor, action, task_id, detail FROM audit_log \
+        let rows = self
+            .q(
+                "SELECT id, ts_ms, actor, action, task_id, detail FROM audit_log \
              WHERE id > ? ORDER BY id LIMIT ?",
-        )
-        .bind(after)
-        .bind(i64::from(limit.clamp(1, 10_000)))
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .bind(after)
+            .bind(i64::from(limit.clamp(1, 10_000)))
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(entry_of).collect()
     }
 
@@ -486,13 +501,14 @@ impl Store {
         let mut prev = String::new();
         let mut after = 0;
         loop {
-            let rows = sqlx::query(
-                "SELECT id, ts_ms, actor, action, task_id, detail, hash FROM audit_log \
+            let rows = self
+                .q(
+                    "SELECT id, ts_ms, actor, action, task_id, detail, hash FROM audit_log \
                  WHERE id > ? ORDER BY id LIMIT 1000",
-            )
-            .bind(after)
-            .fetch_all(&self.pool)
-            .await?;
+                )
+                .bind(after)
+                .fetch_all(&self.pool)
+                .await?;
             if rows.is_empty() {
                 return Ok(None);
             }

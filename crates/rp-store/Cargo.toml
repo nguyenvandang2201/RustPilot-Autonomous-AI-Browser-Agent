@@ -1,6 +1,6 @@
 [package]
 name = "rp-store"
-description = "Persistence of tasks, events, steps and artifacts (SQLite first, PostgreSQL later)."
+description = "Persistence of tasks, events, steps and artifacts: SQLite or PostgreSQL, files on disk or in S3."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 rp-core.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
 rp-protocol.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

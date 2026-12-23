@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rp_core::{
     ContentBlock, EventEnvelope, FailureKind, Human, Plan, TaskEvent, TaskId, TaskSpec, TaskStatus,
@@ -18,8 +18,10 @@ use rp_llm::{
     StopReason, StructuredRequest, Usage, tools,
 };
 use rp_memory::{HintStore, SiteHint, WorkingMemory, domain_of, render_hints};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::checkpoint::{CHECKPOINT_VERSION, Checkpoint, Checkpointer, INTERRUPTED, resumed_note};
 use crate::context;
 use crate::control::{ControlState, TaskControl};
 use crate::evaluator::{Evidence, Judge, Verdict};
@@ -61,6 +63,8 @@ pub struct AgentOptions {
     pub instructions: Option<String>,
     /// The model's own web search, to find pages (it still opens them to read them).
     pub web_search: Option<rp_llm::WebSearch>,
+    /// Where checkpoints go, so the run can go on elsewhere ([`resume_task`]).
+    pub checkpointer: Option<Arc<dyn Checkpointer>>,
 }
 
 /// Everything a run needs besides the browser.
@@ -79,7 +83,8 @@ pub struct AgentDeps {
 }
 
 /// Counters for the eval report.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RunStats {
     /// Usage of the evaluator (also counted in the total).
     pub judge_usage: Usage,
@@ -130,6 +135,12 @@ struct Run<'a> {
     page_url: String,
     fingerprint: Option<u64>,
     limits: rp_core::Limits,
+    judge_retries: u32,
+    /// The last answer the model gave.
+    answer: Option<String>,
+    hint_domain: Option<String>,
+    /// The browser state of the last checkpoint.
+    last_browser: Option<Value>,
 }
 
 fn now_ms() -> u64 {
@@ -241,6 +252,55 @@ impl Run<'_> {
             active: false,
         });
         true
+    }
+
+    /// Saves a checkpoint, when the run has a checkpointer and the session can be saved.
+    /// `pending`: calls of the last turn that have not run yet.
+    async fn checkpoint(
+        &mut self,
+        spec: &TaskSpec,
+        session: &mut dyn LlmSession,
+        exec: &dyn Executor,
+        started: Instant,
+        pending: &[ToolCall],
+    ) {
+        let Some(checkpointer) = self.deps.options.checkpointer.clone() else {
+            return;
+        };
+        let Some(state) = session.state() else {
+            return;
+        };
+        // Before actions the browser is as it was after the last step.
+        if pending.is_empty() || self.last_browser.is_none() {
+            self.last_browser = exec.export_state().await;
+        }
+        let mut stats = self.stats;
+        stats.failures = self.recovery.seen;
+        stats.recovered = self.recovery.recovered;
+        let checkpoint = Checkpoint {
+            version: CHECKPOINT_VERSION,
+            task_id: self.task_id,
+            spec: spec.clone(),
+            step: self.step,
+            seq: self.seq,
+            usage: self.usage,
+            stats,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            plan: self.plan.clone(),
+            memory: self.memory.clone(),
+            observations: self.observations.iter().cloned().collect(),
+            page_url: self.page_url.clone(),
+            judge_retries: self.judge_retries,
+            loops: self.loops,
+            answer: self.answer.clone(),
+            hint_domain: self.hint_domain.clone(),
+            pending: pending.to_vec(),
+            session: state,
+            browser: self.last_browser.clone(),
+        };
+        if let Err(e) = checkpointer.save(&checkpoint).await {
+            tracing::warn!(task = %self.task_id, "saving a checkpoint failed: {e}");
+        }
     }
 
     fn set_plan(&mut self, plan: Plan) {
@@ -502,30 +562,126 @@ pub async fn run_task_with_id(
     exec: &mut dyn Executor,
     deps: &AgentDeps,
 ) -> TaskResult {
-    let mut run = Run {
-        task_id,
-        deps,
-        seq: 0,
-        usage: Usage::default(),
-        step: 0,
-        observations: VecDeque::new(),
-        redactor: Redactor::default(),
-        plan: Plan::default(),
-        memory: WorkingMemory::new(),
-        detector: LoopDetector::new(),
-        recovery: Recovery::new(),
-        loops: 0,
-        stats: RunStats::default(),
-        page_url: String::new(),
-        fingerprint: None,
-        limits: spec.limits.clone(),
-    };
+    run_task_after(task_id, spec, 0, exec, deps).await
+}
+
+/// Like [`run_task_with_id`], numbering events after `after_seq`: a task started again from
+/// the beginning keeps the events of the run that stopped.
+pub async fn run_task_after(
+    task_id: TaskId,
+    spec: &TaskSpec,
+    after_seq: u64,
+    exec: &mut dyn Executor,
+    deps: &AgentDeps,
+) -> TaskResult {
+    let mut run = Run::new(task_id, deps, spec, after_seq);
     run.emit(TaskEvent::TaskStarted { spec: spec.clone() });
     let started = Instant::now();
 
     let mut shown_hints = (None, Vec::new());
     let (status, answer, session) = drive(&mut run, spec, exec, started, &mut shown_hints).await;
+    finish_run(run, status, answer, session, shown_hints).await
+}
 
+/// Goes on with a run from its last checkpoint, in a new browser. Events are numbered after
+/// both the checkpoint's and `after_seq` (events the stopped run sent after its checkpoint).
+pub async fn resume_task(
+    checkpoint: Checkpoint,
+    after_seq: u64,
+    exec: &mut dyn Executor,
+    deps: &AgentDeps,
+) -> TaskResult {
+    let spec = checkpoint.spec.clone();
+    let mut run = Run::new(
+        checkpoint.task_id,
+        deps,
+        &spec,
+        checkpoint.seq.max(after_seq),
+    );
+    run.usage = checkpoint.usage;
+    run.stats = checkpoint.stats;
+    run.recovery.seen = checkpoint.stats.failures;
+    run.recovery.recovered = checkpoint.stats.recovered;
+    run.step = checkpoint.step;
+    run.plan = checkpoint.plan.clone();
+    run.memory = checkpoint.memory.clone();
+    run.observations = checkpoint.observations.iter().cloned().collect();
+    run.page_url = checkpoint.page_url.clone();
+    run.judge_retries = checkpoint.judge_retries;
+    run.loops = checkpoint.loops;
+    run.answer = checkpoint.answer.clone();
+    run.hint_domain = checkpoint.hint_domain.clone();
+    let started = Instant::now()
+        .checked_sub(Duration::from_millis(checkpoint.elapsed_ms))
+        .unwrap_or_else(Instant::now);
+    let shown_hints = (checkpoint.hint_domain.clone(), Vec::new());
+
+    let (status, answer, session) = match resume_session(&mut run, &checkpoint, exec).await {
+        Ok(session) => drive_loop(&mut run, &spec, exec, started, session).await,
+        Err(kind) => (failed(kind), run.answer.clone(), None),
+    };
+    finish_run(run, status, answer, session, shown_hints).await
+}
+
+/// The conversation and the browser of a checkpoint, and the notes that tell the model.
+async fn resume_session(
+    run: &mut Run<'_>,
+    checkpoint: &Checkpoint,
+    exec: &mut dyn Executor,
+) -> Result<Box<dyn LlmSession>, FailureKind> {
+    let mut session = run
+        .deps
+        .llm
+        .resume(checkpoint.session.clone())
+        .map_err(|e| FailureKind::Interrupted {
+            detail: format!("the conversation could not be resumed: {e}"),
+        })?;
+    let mut tabs = None;
+    let mut restore_error = None;
+    if let Some(state) = &checkpoint.browser {
+        tabs = state["tabs"].as_array().map(Vec::len);
+        if let Err(e) = exec.restore_state(state).await {
+            restore_error = Some(e);
+        }
+    }
+    run.last_browser = checkpoint.browser.clone();
+    run.page_url = exec
+        .page()
+        .await
+        .map(|(u, _)| u)
+        .unwrap_or_else(|| checkpoint.page_url.clone());
+    run.fingerprint = exec.fingerprint().await;
+    if !checkpoint.pending.is_empty() {
+        let outcomes: Vec<ToolOutcome> = checkpoint
+            .pending
+            .iter()
+            .map(|c| ToolOutcome::error(c, INTERRUPTED))
+            .collect();
+        for (c, o) in checkpoint.pending.iter().zip(&outcomes) {
+            run.emit(TaskEvent::ActionExecuted {
+                step: run.step,
+                call_id: c.id.clone(),
+                is_error: true,
+                summary: summary_of(o),
+                duration_ms: 0,
+            });
+        }
+        session.push_tool_results(&outcomes);
+    }
+    let note = resumed_note(tabs, restore_error.as_deref());
+    run.hint(session.as_mut(), note);
+    Ok(session)
+}
+
+/// Writes the transcript, updates site hints and emits the end of the run.
+async fn finish_run(
+    mut run: Run<'_>,
+    status: TaskStatus,
+    answer: Option<String>,
+    session: Option<Box<dyn LlmSession>>,
+    shown_hints: (Option<String>, Vec<SiteHint>),
+) -> TaskResult {
+    let deps = run.deps;
     if let (Some(trace), Some(session)) = (&deps.trace, &session) {
         trace.write_transcript(&session.transcript());
     }
@@ -539,12 +695,39 @@ pub async fn run_task_with_id(
         cost_usd: run.usage.cost_usd,
     });
     TaskResult {
-        task_id,
+        task_id: run.task_id,
         status,
         answer,
         steps: run.step,
         usage: run.usage,
         stats: run.stats,
+    }
+}
+
+impl<'a> Run<'a> {
+    fn new(task_id: TaskId, deps: &'a AgentDeps, spec: &TaskSpec, seq: u64) -> Self {
+        Run {
+            task_id,
+            deps,
+            seq,
+            usage: Usage::default(),
+            step: 0,
+            observations: VecDeque::new(),
+            redactor: Redactor::default(),
+            plan: Plan::default(),
+            memory: WorkingMemory::new(),
+            detector: LoopDetector::new(),
+            recovery: Recovery::new(),
+            loops: 0,
+            stats: RunStats::default(),
+            page_url: String::new(),
+            fingerprint: None,
+            limits: spec.limits.clone(),
+            judge_retries: 0,
+            answer: None,
+            hint_domain: None,
+            last_browser: None,
+        }
     }
 }
 
@@ -694,7 +877,7 @@ async fn drive(
     run: &mut Run<'_>,
     spec: &TaskSpec,
     exec: &mut dyn Executor,
-    mut started: Instant,
+    started: Instant,
     shown_hints: &mut (Option<String>, Vec<SiteHint>),
 ) -> Driven {
     let limits = &spec.limits;
@@ -740,6 +923,7 @@ async fn drive(
     } else {
         shown_hints.0 = domain;
     }
+    run.hint_domain = shown_hints.0.clone();
 
     // The first plan.
     if let Some(settings) = &opts.planner {
@@ -813,9 +997,23 @@ async fn drive(
             );
         }
     };
+    // From here the task goes on elsewhere rather than starting again.
+    run.checkpoint(spec, session.as_mut(), &*exec, started, &[])
+        .await;
 
-    let mut judge_retries = 0;
-    let mut answer = None;
+    drive_loop(run, spec, exec, started, session).await
+}
+
+/// The steps, from wherever the run is.
+async fn drive_loop(
+    run: &mut Run<'_>,
+    spec: &TaskSpec,
+    exec: &mut dyn Executor,
+    mut started: Instant,
+    mut session: Box<dyn LlmSession>,
+) -> Driven {
+    let limits = &spec.limits;
+    let opts = &run.deps.options;
     while run.step < limits.max_steps {
         if let Some(control) = run.deps.control.clone() {
             let next = run.step + 1;
@@ -847,13 +1045,17 @@ async fn drive(
                 }
             }
             if control.state() == ControlState::Cancel {
-                return (failed(FailureKind::Cancelled), answer, Some(session));
+                return (
+                    failed(FailureKind::Cancelled),
+                    run.answer.clone(),
+                    Some(session),
+                );
             }
         }
         if started.elapsed() >= limits.max_duration {
             return (
                 failed(FailureKind::TimeBudgetExceeded),
-                answer,
+                run.answer.clone(),
                 Some(session),
             );
         }
@@ -862,10 +1064,24 @@ async fn drive(
         let step = run.step;
         run.emit(TaskEvent::StepStarted { step });
 
-        let turn = match next_turn(run, session.as_mut(), deadline).await {
+        let llm_span = tracing::info_span!(
+            "llm.turn",
+            step,
+            model = %run.deps.actor.model,
+            input_tokens = tracing::field::Empty,
+            output_tokens = tracing::field::Empty,
+        );
+        let turned = tracing::Instrument::instrument(
+            next_turn(run, session.as_mut(), deadline),
+            llm_span.clone(),
+        )
+        .await;
+        let turn = match turned {
             TurnResult::Turn(t) => t,
-            TurnResult::Failed(kind) => return (failed(kind), answer, Some(session)),
+            TurnResult::Failed(kind) => return (failed(kind), run.answer.clone(), Some(session)),
         };
+        llm_span.record("input_tokens", turn.usage.input_tokens);
+        llm_span.record("output_tokens", turn.usage.output_tokens);
         run.usage.add(&turn.usage);
         run.emit(TaskEvent::LlmUsage {
             step,
@@ -908,18 +1124,28 @@ async fn drive(
         if run.usage.cost_usd > limits.max_cost_usd {
             return (
                 failed(FailureKind::CostBudgetExceeded),
-                answer,
+                run.answer.clone(),
                 Some(session),
             );
         }
 
         match turn.stop {
             StopReason::ToolUse if !turn.tool_calls.is_empty() => {
+                run.checkpoint(spec, session.as_mut(), &*exec, started, &turn.tool_calls)
+                    .await;
                 let before_url = run.page_url.clone();
                 let before = run.fingerprint;
-                let outcomes = match run.run_calls(exec, &turn.tool_calls).await {
+                let names: Vec<&str> = turn.tool_calls.iter().map(|c| c.name.as_str()).collect();
+                let actions_span =
+                    tracing::info_span!("browser.actions", step, calls = %names.join(","));
+                let ran = tracing::Instrument::instrument(
+                    run.run_calls(exec, &turn.tool_calls),
+                    actions_span,
+                )
+                .await;
+                let outcomes = match ran {
                     Ok(o) => o,
-                    Err(kind) => return (failed(kind), answer, Some(session)),
+                    Err(kind) => return (failed(kind), run.answer.clone(), Some(session)),
                 };
                 session.push_tool_results(&outcomes);
                 if let Some(f) = &opts.finder {
@@ -967,7 +1193,7 @@ async fn drive(
             StopReason::PauseTurn => {}
             StopReason::EndTurn | StopReason::ToolUse => {
                 let text = turn.text.trim().to_owned();
-                answer = Some(text.clone());
+                run.answer = Some(text.clone());
                 let (url, title) = exec.page().await.unwrap_or_default();
                 let evidence = Evidence {
                     url,
@@ -986,21 +1212,21 @@ async fn drive(
                                     passed: true,
                                     feedback: String::new(),
                                 });
-                                return (TaskStatus::Succeeded, answer, Some(session));
+                                return (TaskStatus::Succeeded, run.answer.clone(), Some(session));
                             }
                             Verdict::Fail(feedback) => {
                                 run.emit(TaskEvent::Evaluation {
                                     passed: false,
                                     feedback: feedback.clone(),
                                 });
-                                if judge_retries >= JUDGE_RETRIES {
+                                if run.judge_retries >= JUDGE_RETRIES {
                                     return (
                                         failed(FailureKind::JudgeRejected { feedback }),
-                                        answer,
+                                        run.answer.clone(),
                                         Some(session),
                                     );
                                 }
-                                judge_retries += 1;
+                                run.judge_retries += 1;
                                 run.hint(
                                     session.as_mut(),
                                     format!(
@@ -1015,7 +1241,7 @@ async fn drive(
                             failed(FailureKind::LlmError {
                                 detail: format!("judge: {e}"),
                             }),
-                            answer,
+                            run.answer.clone(),
                             Some(session),
                         );
                     }
@@ -1046,21 +1272,29 @@ async fn drive(
                     session.push_system(note);
                 }
             }
-            StopReason::Refusal => return (failed(FailureKind::Refused), answer, Some(session)),
+            StopReason::Refusal => {
+                return (
+                    failed(FailureKind::Refused),
+                    run.answer.clone(),
+                    Some(session),
+                );
+            }
             StopReason::Other => {
                 return (
                     failed(FailureKind::LlmError {
                         detail: "the model stopped for an unknown reason".into(),
                     }),
-                    answer,
+                    run.answer.clone(),
                     Some(session),
                 );
             }
         }
+        run.checkpoint(spec, session.as_mut(), &*exec, started, &[])
+            .await;
     }
     (
         failed(FailureKind::StepBudgetExceeded),
-        answer,
+        run.answer.clone(),
         Some(session),
     )
 }

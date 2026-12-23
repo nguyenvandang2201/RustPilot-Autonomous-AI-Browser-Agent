@@ -1,0 +1,83 @@
+# promtool test rules deploy/observability/alerts.test.yaml
+rule_files: [alerts.yaml]
+evaluation_interval: 1m
+tests:
+  - name: many failures fire, few do not
+    interval: 1m
+    input_series:
+      - series: 'rustpilot_tasks_finished_total{state="failed",instance="s"}'
+        values: '0+1x60'
+      - series: 'rustpilot_tasks_finished_total{state="succeeded",instance="s"}'
+        values: '0+1x60'
+      - series: 'rustpilot_tasks{state="running",instance="s"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: RustPilotTaskFailureRate
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: More than 20% of the tasks of the last 30 minutes failed.
+              description: >-
+                Look at the failure reasons of recent tasks (GET /api/v1/tasks?status=failed).
+                Many "llm_error" mean the model API or its credentials; many "browser_crashed"
+                mean the workers (memory, /dev/shm, seccomp).
+      - eval_time: 45m
+        alertname: RustPilotQueueStuck
+        exp_alerts: []
+
+  - name: a queue that does not move
+    interval: 1m
+    input_series:
+      - series: 'rustpilot_queue_pending{instance="s"}'
+        values: '5x40'
+      - series: 'rustpilot_tasks_finished_total{state="succeeded",instance="s"}'
+        values: '3x40'
+      - series: 'rustpilot_workers{instance="s"}'
+        values: '0x40'
+      - series: 'rustpilot_tasks{state="queued",instance="s"}'
+        values: '5x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: RustPilotQueueStuck
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: Tasks wait in the queue and none has ended for 15 minutes.
+              description: >-
+                Check that workers are up and connected to NATS (rustpilot_workers), that KEDA
+                scales them, and the workers' logs.
+      - eval_time: 25m
+        alertname: RustPilotNoWorkers
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: Tasks are queued but no worker is up.
+      - eval_time: 25m
+        alertname: RustPilotServerMetricsMissing
+        exp_alerts: []
+
+  - name: an idle worker with processes left
+    interval: 1m
+    input_series:
+      - series: 'rp_worker_running{instance="w1"}'
+        values: '0x90'
+      - series: 'rp_worker_child_processes{instance="w1"}'
+        values: '40x90'
+      - series: 'rp_worker_running{instance="w2"}'
+        values: '0x90'
+      - series: 'rp_worker_child_processes{instance="w2"}'
+        values: '7x90'
+      - series: 'rustpilot_tasks{state="running",instance="s"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: RustPilotBrowserProcessesLeft
+        exp_alerts:
+          - exp_labels: { severity: warning, instance: w1 }
+            exp_annotations:
+              summary: An idle worker keeps more processes than its browser needs.
+              description: >-
+                w1 has run nothing for 30 minutes but has 40
+                processes below it: pages or browsers of ended tasks were not closed. Restart the
+                pod and report it with the worker's log.

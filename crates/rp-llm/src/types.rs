@@ -44,18 +44,48 @@ pub struct Pricing {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
+    /// Writing the 5-minute cache (1.25 × input).
     pub cache_write: f64,
+    /// Writing the 1-hour cache; 2 × input when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h: Option<f64>,
+    /// Every price of a fast-mode request is this many times the standard one (2 when not
+    /// given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_multiplier: Option<f64>,
 }
 
 impl Pricing {
+    /// The cost of a request; `cache_write` is written to the 5-minute cache.
     #[must_use]
     pub fn cost(&self, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+        self.cost_of(input, output, cache_read, cache_write, 0, false)
+    }
+
+    /// The cost of a request with the cache writes split by lifetime, in fast mode or not.
+    #[must_use]
+    pub fn cost_of(
+        &self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        write_5m: u64,
+        write_1h: u64,
+        fast: bool,
+    ) -> f64 {
         let m = 1_000_000.0;
-        (input as f64 * self.input
+        let write_1h_price = self.cache_write_1h.unwrap_or(2.0 * self.input);
+        let standard = (input as f64 * self.input
             + output as f64 * self.output
             + cache_read as f64 * self.cache_read
-            + cache_write as f64 * self.cache_write)
-            / m
+            + write_5m as f64 * self.cache_write
+            + write_1h as f64 * write_1h_price)
+            / m;
+        if fast {
+            standard * self.fast_multiplier.unwrap_or(2.0)
+        } else {
+            standard
+        }
     }
 }
 
@@ -81,13 +111,51 @@ pub struct AssistantTurn {
 }
 
 /// Model choice for one role (actor, judge, ...).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelSettings {
     pub model: String,
     /// `low`, `medium`, `high`, `xhigh` or `max`; providers without effort ignore it.
     #[serde(default)]
     pub effort: Option<String>,
     pub max_tokens: u32,
+    /// How long the conversation's prompt cache lives: `5m` (default) or `1h`. Writing the
+    /// hour-long cache costs 2 × input instead of 1.25 ×; it pays off when a task waits more
+    /// than five minutes between turns (approvals, takeovers, slow pages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
+    /// `fast`: Claude's fast mode, up to 2.5 × faster output at a higher price (Opus 5.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+}
+
+impl ModelSettings {
+    /// Checks the values a provider will send.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(e) = &self.effort
+            && !["low", "medium", "high", "xhigh", "max"].contains(&e.as_str())
+        {
+            return Err(format!(
+                "effort `{e}` is not low, medium, high, xhigh or max"
+            ));
+        }
+        if let Some(t) = &self.cache_ttl
+            && !["5m", "1h"].contains(&t.as_str())
+        {
+            return Err(format!("cache_ttl `{t}` is not 5m or 1h"));
+        }
+        if let Some(s) = &self.speed
+            && !["fast", "standard"].contains(&s.as_str())
+        {
+            return Err(format!("speed `{s}` is not fast or standard"));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn fast(&self) -> bool {
+        self.speed.as_deref() == Some("fast")
+    }
 }
 
 /// One of RustPilot's own tools (outside the browser toolset), such as `ask_human`.
@@ -181,6 +249,19 @@ impl LlmError {
     }
 }
 
+/// A conversation saved to go on later, possibly in another process (a task moved to another
+/// worker). Opened again with [`LlmProvider::resume`] of the same provider.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionState {
+    /// [`LlmProvider::name`] of the provider that made it.
+    pub provider: String,
+    /// Everything but the messages: model settings, tools, notes not yet sent.
+    pub head: Value,
+    /// The conversation, verbatim. Append-only (ADR-003): a later state of the same session
+    /// starts with these same messages, so a store can keep only the new ones.
+    pub messages: Vec<Value>,
+}
+
 /// An append-only conversation with one model.
 ///
 /// The session owns the provider-specific history, so blocks the harness does not understand
@@ -197,6 +278,11 @@ pub trait LlmSession: Send {
     fn push_user(&mut self, text: &str);
     /// The conversation as sent to the provider, for the trace (redact before writing).
     fn transcript(&self) -> Value;
+    /// The conversation as it stands, to go on with [`LlmProvider::resume`]; `None` when the
+    /// provider cannot do that.
+    fn state(&self) -> Option<SessionState> {
+        None
+    }
 }
 
 #[async_trait]
@@ -207,4 +293,12 @@ pub trait LlmProvider: Send + Sync {
     fn start(&self, setup: SessionSetup) -> Result<Box<dyn LlmSession>, LlmError>;
     /// One request whose answer is JSON that follows `schema`.
     async fn structured(&self, request: StructuredRequest) -> Result<(Value, Usage), LlmError>;
+    /// Opens a conversation again from [`LlmSession::state`], exactly as it was.
+    fn resume(&self, state: SessionState) -> Result<Box<dyn LlmSession>, LlmError> {
+        Err(LlmError::Config(format!(
+            "the {} provider cannot resume a conversation of {}",
+            self.name(),
+            state.provider
+        )))
+    }
 }

@@ -1,0 +1,29 @@
+[package]
+name = "rp-worker"
+description = "RustPilot worker: runs the tasks a cluster's server queues on NATS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rp-worker"
+path = "src/main.rs"
+
+[dependencies]
+rp-browser.workspace = true
+rp-core.workspace = true
+rp-llm.workspace = true
+rp-orchestrator.workspace = true
+rp-policy.workspace = true
+rp-telemetry.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+secrecy.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

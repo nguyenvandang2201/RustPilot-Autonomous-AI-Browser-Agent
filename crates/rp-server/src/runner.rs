@@ -6,18 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use rp_agent::setup::Toggles;
 use rp_agent::{
-    AcceptAll, AgentDeps, AgentOptions, EventSink, Executor, Judge, LlmJudge, TaskControl,
-    TraceWriter, run_task_with_id,
+    AcceptAll, AgentDeps, EventSink, Judge, LlmJudge, TaskControl, TraceWriter, run_task_with_id,
 };
-use rp_browser::{
-    Browser, ChromeConfig, LiveView, Session, SessionFeatures, SessionOptions, TakeoverHandle,
-};
+use rp_browser::{LiveView, SessionOptions, TakeoverHandle};
 use rp_core::{EventEnvelope, FailureKind, Limits, TaskEvent, TaskId, TaskSpec, UserInput};
-use rp_llm::{LlmConfig, LlmProvider, ModelSettings, ProviderKind};
-use rp_memory::HintStore;
+pub use rp_orchestrator::runtime::{
+    BrowserSource, ChromeSource, ConfigLlm, LlmChoice, LlmSource, TaskBrowser,
+};
 use rp_orchestrator::supervisor::Supervisor;
 use rp_orchestrator::{JobOutput, RobotsSource};
 use rp_policy::{PolicyConfig, RulePolicy};
@@ -29,132 +25,6 @@ use crate::ServerConfig;
 use crate::approvals::{Approvals, UiApprover};
 use crate::error::ApiError;
 use crate::hub::Hub;
-
-/// The model of a run.
-pub struct LlmChoice {
-    pub provider: Arc<dyn LlmProvider>,
-    pub actor: ModelSettings,
-    /// `None`: the final answer is accepted without a judge.
-    pub judge: Option<ModelSettings>,
-    /// Browser features for the task's session (vision, Set-of-Mark, semantic `find`).
-    pub features: SessionFeatures,
-    /// Planner, memory and context management for the agent.
-    pub options: AgentOptions,
-}
-
-/// Picks the model for a task by profile name.
-pub trait LlmSource: Send + Sync {
-    /// `profile` is `default` or a profile of the LLM configuration.
-    fn choose(&self, profile: &str) -> Result<LlmChoice, String>;
-}
-
-/// Models from `config/llm.toml`.
-pub struct ConfigLlm {
-    pub config: LlmConfig,
-    pub use_judge: bool,
-    /// Site hints shared by every task.
-    pub memory: Option<Arc<HintStore>>,
-}
-
-impl LlmSource for ConfigLlm {
-    fn choose(&self, profile: &str) -> Result<LlmChoice, String> {
-        let name = (profile != "default").then_some(profile);
-        let (_, p) = self.config.profile(name).map_err(|e| e.to_string())?;
-        let provider = self.config.provider(p).map_err(|e| e.to_string())?;
-        let toggles = Toggles::standard(p.vision, p.provider == ProviderKind::Anthropic);
-        let (features, options) =
-            rp_agent::setup::standard(&provider, &p.actor, toggles, self.memory.clone());
-        Ok(LlmChoice {
-            provider,
-            actor: p.actor.clone(),
-            judge: self.use_judge.then(|| p.judge.clone()),
-            features,
-            options,
-        })
-    }
-}
-
-/// A browser session as the server uses it.
-#[async_trait]
-pub trait TaskBrowser: Executor {
-    /// A viewer of the live view, if the browser has one.
-    async fn live_view(&mut self) -> Option<LiveView>;
-    /// Lets a user drive the browser, if it can be driven.
-    fn takeover(&self) -> Option<TakeoverHandle> {
-        None
-    }
-    async fn close(self: Box<Self>);
-}
-
-#[async_trait]
-impl TaskBrowser for Session {
-    async fn live_view(&mut self) -> Option<LiveView> {
-        Some(Session::live_view(self).await)
-    }
-
-    fn takeover(&self) -> Option<TakeoverHandle> {
-        Some(Session::takeover(self))
-    }
-
-    async fn close(self: Box<Self>) {
-        Session::close(*self).await;
-    }
-}
-
-/// Where task sessions come from.
-#[async_trait]
-pub trait BrowserSource: Send + Sync {
-    async fn open(&self, opts: SessionOptions) -> Result<Box<dyn TaskBrowser>, String>;
-    /// Stops what it started (the server is stopping).
-    async fn shutdown(&self) {}
-}
-
-/// One Chrome shared by every task, each in its own browser context. Chrome is started on
-/// first use and again if it died.
-pub struct ChromeSource {
-    config: ChromeConfig,
-    browser: tokio::sync::Mutex<Option<Browser>>,
-}
-
-impl ChromeSource {
-    #[must_use]
-    pub fn new(config: ChromeConfig) -> Self {
-        Self {
-            config,
-            browser: tokio::sync::Mutex::new(None),
-        }
-    }
-}
-
-#[async_trait]
-impl BrowserSource for ChromeSource {
-    async fn open(&self, opts: SessionOptions) -> Result<Box<dyn TaskBrowser>, String> {
-        let mut slot = self.browser.lock().await;
-        let alive = match slot.as_ref() {
-            Some(b) => b.is_alive().await,
-            None => false,
-        };
-        if !alive {
-            if let Some(dead) = slot.take() {
-                dead.shutdown().await;
-            }
-            *slot = Some(
-                Browser::launch(&self.config)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        let browser = slot.as_ref().ok_or("Chrome is not running")?;
-        let session = browser.new_session(opts).await.map_err(|e| e.to_string())?;
-        Ok(Box::new(session))
-    }
-
-    async fn shutdown(&self) {
-        if let Some(b) = self.browser.lock().await.take() {
-            b.shutdown().await;
-        }
-    }
-}
 
 /// Sends a run's events to the hub (and from there to the store and the UI).
 pub(crate) struct HubSink(pub(crate) Arc<Hub>);
@@ -201,9 +71,13 @@ pub(crate) struct Runner {
     pub approvals: Arc<Approvals>,
     llm: Arc<dyn LlmSource>,
     browsers: Arc<dyn BrowserSource>,
-    runs_dir: PathBuf,
-    config: Arc<ServerConfig>,
+    pub(crate) runs_dir: PathBuf,
+    pub(crate) config: Arc<ServerConfig>,
     slots: Arc<Semaphore>,
+    /// Tasks workers run (cluster mode).
+    pub(crate) remote: Mutex<HashMap<TaskId, crate::cluster::Remote>>,
+    /// Set when the server stops: the loops of cluster mode end.
+    pub(crate) stopping: tokio::sync::watch::Sender<bool>,
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
     takeovers: Mutex<HashMap<TaskId, Takeover>>,
     /// Research trees, started on first use.
@@ -249,6 +123,8 @@ impl Runner {
             slots: Arc::new(Semaphore::new(config.max_parallel.max(1))),
             config,
             controls: Mutex::new(HashMap::new()),
+            remote: Mutex::new(HashMap::new()),
+            stopping: tokio::sync::watch::Sender::new(false),
             takeovers: Mutex::new(HashMap::new()),
             supervisor: OnceLock::new(),
             robots: OnceLock::new(),
@@ -265,6 +141,10 @@ impl Runner {
 
     pub fn control(&self, task: TaskId) -> Option<Arc<TaskControl>> {
         self.controls().get(&task).cloned()
+    }
+
+    pub(crate) fn insert_control(&self, task: TaskId, control: Arc<TaskControl>) {
+        self.controls().insert(task, control);
     }
 
     fn takeovers(&self) -> std::sync::MutexGuard<'_, HashMap<TaskId, Takeover>> {
@@ -399,6 +279,11 @@ impl Runner {
     }
 
     pub async fn shutdown(&self) {
+        self.stopping.send_replace(true);
+        if self.config.cluster.is_some() {
+            // The workers go on; the next coordinator follows their tasks again.
+            return;
+        }
         let controls: Vec<_> = self.controls().values().cloned().collect();
         for c in controls {
             c.cancel();
@@ -445,6 +330,12 @@ impl Runner {
             Some(n) => n as usize,
             None => self.config.research.researchers,
         };
+        if kind == TaskKind::Research && self.config.cluster.is_some() {
+            return Err(ApiError::BadRequest(
+                "research tasks need a single server for now: this one queues tasks for workers"
+                    .into(),
+            ));
+        }
         if kind == TaskKind::Agent && req.researchers.is_some() {
             return Err(ApiError::BadRequest(
                 "researchers is for research tasks only".into(),
@@ -498,16 +389,32 @@ impl Runner {
         });
         self.queued.fetch_add(1, Ordering::SeqCst);
 
+        if let Some(cluster) = self.config.cluster.clone() {
+            let me = Arc::clone(self);
+            let span = tracing::info_span!("task.queue", task = %id);
+            tokio::spawn(tracing::Instrument::instrument(
+                async move {
+                    me.run_remote(&cluster, id, spec, control, false).await;
+                    me.finish_remote(id).await;
+                },
+                span,
+            ));
+            return Ok(summary);
+        }
         let me = Arc::clone(self);
         tokio::spawn(async move {
             // A panic in a run must not leave the task looking alive.
             let inner = tokio::spawn({
                 let me = Arc::clone(&me);
                 let control = Arc::clone(&control);
-                async move {
-                    let job = Job { kind, researchers };
-                    me.run(id, spec, choice, policy, control, job).await;
-                }
+                let span = tracing::info_span!("task.run", task = %id);
+                tracing::Instrument::instrument(
+                    async move {
+                        let job = Job { kind, researchers };
+                        me.run(id, spec, choice, policy, control, job).await;
+                    },
+                    span,
+                )
             });
             if let Err(e) = inner.await {
                 tracing::error!(task = %id, "the run stopped abnormally: {e}");
@@ -521,7 +428,7 @@ impl Runner {
         Ok(summary)
     }
 
-    async fn finish(&self, id: TaskId) {
+    pub(crate) async fn finish(&self, id: TaskId) {
         if let Some(Takeover {
             holder: Some((_, who)),
             ..
@@ -533,6 +440,7 @@ impl Runner {
         self.approvals.clear(id);
         self.controls().remove(&id);
         if let Ok(Some((task, _, _))) = self.store.task(id).await {
+            self.hub.metrics.finished(&task);
             self.hub.announce(&ServerMsg::Task { task });
         }
     }

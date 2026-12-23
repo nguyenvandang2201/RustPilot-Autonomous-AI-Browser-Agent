@@ -14,8 +14,8 @@ pub trait Queued {
     fn user(&self) -> &str;
 }
 
-/// A queue of waiting tasks. The in-process queue is [`MemoryQueue`]; Phase 6 adds one on
-/// NATS JetStream behind the same trait.
+/// A queue of waiting tasks in one process ([`MemoryQueue`]). Cluster mode queues tasks on
+/// NATS JetStream instead, with its own interface ([`crate::dist`]).
 pub trait TaskQueue<T: Queued>: Send {
     fn push(&mut self, item: T);
     /// The next task whose user `may_start`, by priority then age.

@@ -1,0 +1,137 @@
+{{- $name := printf "%s-worker" (include "rustpilot.name" .) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "rustpilot.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.autoscaling.minReplicas }}
+  {{- end }}
+  # A rolling upgrade drains one worker at a time; its tasks move to the others.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "rustpilot.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      # The drain grace plus time to hand the rest over.
+      terminationGracePeriodSeconds: {{ add .Values.worker.drainGraceSecs 30 }}
+      securityContext:
+        seccompProfile:
+          {{- toYaml .Values.worker.seccompProfile | nindent 10 }}
+      containers:
+        - name: worker
+          image: "{{ .Values.image.worker }}:{{ include "rustpilot.tag" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --slots={{ .Values.worker.slots }}
+            - --grace={{ .Values.worker.drainGraceSecs }}
+            - --approval-timeout={{ .Values.worker.approvalTimeoutSecs }}
+            - --max-attempts={{ .Values.worker.maxAttempts }}
+            {{- range .Values.worker.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            {{- include "rustpilot.commonEnv" . | nindent 12 }}
+            - name: RP_WORKER_ID
+              valueFrom:
+                fieldRef: { fieldPath: metadata.name }
+            - name: RP_HEALTH_BIND
+              value: 0.0.0.0:9090
+            - name: RP_RUNS_DIR
+              value: /tmp/runs
+            {{- if .Values.worker.chromeNoSandbox }}
+            - name: RP_CHROME_NO_SANDBOX
+              value: "1"
+            {{- end }}
+            {{- with .Values.worker.egressProxy }}
+            # For the model's API; Chrome's proxy is the policy's [network] setting.
+            - name: HTTPS_PROXY
+              value: {{ . | quote }}
+            - name: NO_PROXY
+              value: ".svc,.cluster.local,localhost,127.0.0.1"
+            {{- end }}
+          envFrom:
+            {{- include "rustpilot.secretEnv" . | nindent 12 }}
+          ports:
+            - name: health
+              containerPort: 9090
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          securityContext:
+            {{- include "rustpilot.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/rustpilot
+            # Chrome's renderers share memory through /dev/shm.
+            - name: shm
+              mountPath: /dev/shm
+            {{- include "rustpilot.natsMounts" . | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 4Gi }
+        - name: home
+          emptyDir: { sizeLimit: 256Mi }
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 1Gi }
+        {{- include "rustpilot.natsVolumes" . | nindent 8 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "rustpilot.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker
+{{- if .Values.autoscaling.enabled }}
+---
+# Scales the workers on the tasks waiting in the work queue.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "rustpilot.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    name: {{ $name }}
+  minReplicaCount: {{ .Values.autoscaling.minReplicas }}
+  maxReplicaCount: {{ .Values.autoscaling.maxReplicas }}
+  cooldownPeriod: {{ .Values.autoscaling.cooldownSeconds }}
+  triggers:
+    - type: nats-jetstream
+      metadata:
+        natsServerMonitoringEndpoint: {{ .Values.nats.monitoringEndpoint | quote }}
+        account: {{ .Values.nats.account | quote }}
+        stream: {{ include "rustpilot.jobsStream" . | quote }}
+        consumer: workers
+        lagThreshold: {{ .Values.autoscaling.lagThreshold | quote }}
+{{- end }}

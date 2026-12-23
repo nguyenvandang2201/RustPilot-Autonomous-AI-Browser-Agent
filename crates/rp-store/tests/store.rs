@@ -1,14 +1,20 @@
-//! The store on an in-memory database: tasks, events, the step projection, artifacts.
+//! The store: tasks, events, the step projection, artifacts.
+//!
+//! Tests that use `store()` run on an in-memory SQLite database, or on a fresh PostgreSQL
+//! database of the server at `RP_TEST_PG_URL` when it is set, e.g.
+//! `RP_TEST_PG_URL=postgres://rp:rp@127.0.0.1/postgres`. The S3 test runs when
+//! `RP_TEST_S3_ENDPOINT` (with `RP_TEST_S3_ACCESS_KEY`, `RP_TEST_S3_SECRET_KEY`) is set.
 
 // Test helpers may unwrap like the tests themselves (clippy.toml only covers #[test] fns).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use proptest::prelude::*;
 use rp_core::{EventEnvelope, FailureKind, Limits, TaskEvent, TaskId, TaskSpec, TaskStatus};
 use rp_protocol::TaskState;
-use rp_store::Store;
+use rp_store::{Backend, Blobs as _, LocalBlobs, S3Blobs, S3Config, Store};
 use serde_json::json;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -17,12 +23,34 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     d
 }
 
+/// A new, empty database on the PostgreSQL server of `RP_TEST_PG_URL`, if set.
+async fn pg_url() -> Option<String> {
+    use sqlx::Connection as _;
+    let admin = std::env::var("RP_TEST_PG_URL").ok()?;
+    sqlx::any::install_default_drivers();
+    let name = format!("rp_test_{}", uuid::Uuid::now_v7().simple());
+    let mut c = sqlx::AnyConnection::connect(&admin).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut c)
+        .await
+        .unwrap();
+    c.close().await.unwrap();
+    let (server, _) = admin.rsplit_once('/').unwrap();
+    Some(format!("{server}/{name}"))
+}
+
 async fn store() -> (Store, std::path::PathBuf) {
     let dir = temp_dir("mem");
-    (
-        Store::open_in_memory(dir.join("artifacts")).await.unwrap(),
-        dir,
-    )
+    let s = match pg_url().await {
+        Some(url) => Store::connect(
+            &url,
+            Arc::new(LocalBlobs::new(dir.join("artifacts")).unwrap()),
+        )
+        .await
+        .unwrap(),
+        None => Store::open_in_memory(dir.join("artifacts")).await.unwrap(),
+    };
+    (s, dir)
 }
 
 fn spec(prompt: &str) -> TaskSpec {
@@ -233,7 +261,7 @@ async fn artifacts_are_content_addressed_and_survive_a_restart() {
             s.artifact(&a1).await.unwrap().unwrap(),
             s.artifact(&a2).await.unwrap().unwrap(),
         );
-        assert_eq!(f1.path, f2.path, "the same bytes are stored once");
+        assert_eq!(f1.key, f2.key, "the same bytes are stored once");
         s.set_screenshot(id, 1, &a1).await.unwrap();
         s.append_events(&run_events(id)).await.unwrap();
         s.close().await;
@@ -247,7 +275,7 @@ async fn artifacts_are_content_addressed_and_survive_a_restart() {
     );
     let shot = s.screenshot(id, 1).await.unwrap().unwrap();
     assert_eq!(shot.id, artifact);
-    assert_eq!(std::fs::read(&shot.path).unwrap(), jpeg);
+    assert_eq!(s.read_artifact(&shot).await.unwrap(), jpeg);
     assert_eq!(s.steps(id).await.unwrap()[0].title.as_deref(), Some("Shop"));
     assert!(s.artifact("../../etc/passwd").await.unwrap().is_none());
     s.close().await;
@@ -282,12 +310,12 @@ async fn screenshots_can_be_deleted_per_task_and_by_age() {
     s.set_screenshot(a, 1, &a1).await.unwrap();
     s.set_screenshot(b, 1, &b1).await.unwrap();
     s.set_screenshot(b, 2, &b2).await.unwrap();
-    let shared_path = s.artifact(&a1).await.unwrap().unwrap().path;
+    let shared = s.artifact(&a1).await.unwrap().unwrap().key;
 
     assert_eq!(s.delete_screenshots(Some(a), None).await.unwrap(), 1);
     assert!(s.screenshot(a, 1).await.unwrap().is_none());
     assert!(
-        shared_path.exists(),
+        s.blobs().exists(&shared).await.unwrap(),
         "task b still uses the same content, so the file stays"
     );
     assert!(s.screenshot(b, 1).await.unwrap().is_some());
@@ -301,7 +329,7 @@ async fn screenshots_can_be_deleted_per_task_and_by_age() {
         2
     );
     assert!(s.screenshot(b, 2).await.unwrap().is_none());
-    assert!(!shared_path.exists());
+    assert!(!s.blobs().exists(&shared).await.unwrap());
     assert_eq!(
         s.steps(b).await.unwrap().len(),
         2,
@@ -446,7 +474,7 @@ async fn research_tasks_keep_their_sub_tasks_findings_and_reports() {
         .await
         .unwrap();
     let md = store.report(lead, ReportFormat::Md).await.unwrap().unwrap();
-    assert_eq!(std::fs::read_to_string(&md.path).unwrap(), "# Report");
+    assert_eq!(store.read_artifact(&md).await.unwrap(), b"# Report");
     assert!(md.mime.starts_with("text/markdown"));
     assert!(
         store
@@ -455,4 +483,147 @@ async fn research_tasks_keep_their_sub_tasks_findings_and_reports() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Plan, Phase 6: every migration can be undone and applied again.
+#[tokio::test]
+async fn migrations_go_down_and_up_again() {
+    let (s, _dir) = store().await;
+    let latest = s.schema_version().await.unwrap();
+    assert!(latest >= 3);
+    let id = TaskId::new();
+    s.create_task(id, &spec("kept"), 1).await.unwrap();
+
+    s.downgrade(2).await.unwrap();
+    assert_eq!(s.schema_version().await.unwrap(), 2);
+    s.downgrade(0).await.unwrap();
+    assert_eq!(s.schema_version().await.unwrap(), 0);
+    assert!(s.task(id).await.is_err(), "the tables are gone");
+
+    s.migrate().await.unwrap();
+    assert_eq!(s.schema_version().await.unwrap(), latest);
+    s.create_task(id, &spec("again"), 1).await.unwrap();
+    assert_eq!(s.task(id).await.unwrap().unwrap().0.prompt, "again");
+    if s.backend() == Backend::Postgres {
+        // The audit log stays append-only after the round trip.
+        s.audit(1, "an", "x", None, "").await.unwrap();
+        assert!(s.verify_audit().await.unwrap().is_none());
+    }
+    s.close().await;
+}
+
+#[tokio::test]
+async fn migrations_go_down_and_up_again_on_a_file() {
+    let dir = temp_dir("down");
+    {
+        let s = Store::open(&dir).await.unwrap();
+        s.create_task(TaskId::new(), &spec("x"), 1).await.unwrap();
+        s.downgrade(0).await.unwrap();
+        s.close().await;
+    }
+    let s = Store::open(&dir).await.unwrap();
+    assert!(s.schema_version().await.unwrap() >= 3);
+    assert!(
+        s.list_tasks(None, None, None, 10)
+            .await
+            .unwrap()
+            .tasks
+            .is_empty()
+    );
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan, Phase 6: a backup taken while the store runs restores tasks, events and files.
+#[tokio::test]
+async fn a_backup_restores_tasks_events_and_files() {
+    let dir = temp_dir("backup");
+    let s = Store::open(&dir.join("live")).await.unwrap();
+    let id = TaskId::new();
+    s.create_task(id, &spec("p"), 1).await.unwrap();
+    s.append_events(&run_events(id)).await.unwrap();
+    let shot = s
+        .put_artifact(Some(id), "screenshot", "image/jpeg", b"jpeg bytes")
+        .await
+        .unwrap();
+    s.set_screenshot(id, 1, &shot).await.unwrap();
+    s.audit(5, "an", "task.created", Some("t"), "")
+        .await
+        .unwrap();
+
+    s.backup(&dir.join("copy")).await.unwrap();
+    assert!(
+        s.backup(&dir.join("copy")).await.is_err(),
+        "a backup is not written over another"
+    );
+    // Written after the backup: not in it.
+    s.create_task(TaskId::new(), &spec("later"), 2)
+        .await
+        .unwrap();
+    s.close().await;
+
+    let r = Store::open(&dir.join("copy")).await.unwrap();
+    let (t, _, _) = r.task(id).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Succeeded);
+    assert_eq!(r.events(id, 0, 100).await.unwrap(), run_events(id));
+    let a = r.screenshot(id, 1).await.unwrap().unwrap();
+    assert_eq!(r.read_artifact(&a).await.unwrap(), b"jpeg bytes");
+    assert_eq!(
+        r.list_tasks(None, None, None, 10)
+            .await
+            .unwrap()
+            .tasks
+            .len(),
+        1
+    );
+    assert_eq!(r.verify_audit().await.unwrap(), None);
+    r.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn s3_blobs_round_trip() {
+    let Ok(endpoint) = std::env::var("RP_TEST_S3_ENDPOINT") else {
+        return;
+    };
+    let blobs = S3Blobs::new(S3Config {
+        endpoint: Some(endpoint),
+        region: "us-east-1".into(),
+        bucket: "rp-test".into(),
+        prefix: format!("t-{}/", uuid::Uuid::now_v7().simple()),
+        access_key: std::env::var("RP_TEST_S3_ACCESS_KEY").unwrap(),
+        secret_key: std::env::var("RP_TEST_S3_SECRET_KEY").unwrap(),
+    })
+    .unwrap();
+    blobs.ensure_bucket().await.unwrap();
+    blobs.ensure_bucket().await.unwrap();
+    assert!(!blobs.exists("ab/abc").await.unwrap());
+    assert_eq!(blobs.get("ab/abc").await.unwrap(), None);
+    blobs.put("ab/abc", b"hello s3").await.unwrap();
+    assert!(blobs.exists("ab/abc").await.unwrap());
+    assert_eq!(blobs.get("ab/abc").await.unwrap().unwrap(), b"hello s3");
+    blobs.delete("ab/abc").await.unwrap();
+    assert!(!blobs.exists("ab/abc").await.unwrap());
+
+    // The store with its files in the bucket.
+    let dir = temp_dir("s3");
+    let s = Store::connect(
+        &format!("sqlite:{}", dir.join("db.sqlite").display()),
+        Arc::new(blobs),
+    )
+    .await
+    .unwrap();
+    let id = TaskId::new();
+    s.create_task(id, &spec("p"), 1).await.unwrap();
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let a = s
+        .put_artifact(Some(id), "screenshot", "image/jpeg", &big)
+        .await
+        .unwrap();
+    let a = s.artifact(&a).await.unwrap().unwrap();
+    assert_eq!(s.read_artifact(&a).await.unwrap(), big);
+    assert_eq!(s.delete_screenshots(Some(id), None).await.unwrap(), 1);
+    assert!(!s.blobs().exists(&a.key).await.unwrap());
+    s.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
