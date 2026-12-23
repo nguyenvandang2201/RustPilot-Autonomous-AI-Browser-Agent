@@ -116,6 +116,7 @@ fn settings() -> ModelSettings {
         model: "scripted".into(),
         effort: None,
         max_tokens: 1000,
+        ..Default::default()
     }
 }
 

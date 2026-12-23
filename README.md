@@ -2,7 +2,7 @@
 
 Agent điều khiển trình duyệt bằng AI, viết bằng Rust. Bạn mô tả việc cần làm bằng lời, RustPilot mở một cửa sổ Chrome riêng, tự đọc trang, bấm, gõ, rồi trả lời.
 
-Dự án đang ở Phase 5. RustPilot có dòng lệnh và giao diện web. Agent lập kế hoạch, tự kiểm tra câu trả lời, phục hồi lỗi, nhìn ảnh chụp màn hình và ghi nhớ theo từng trang web. Phase 5 thêm **chế độ research**: nhiều agent đọc nhiều nguồn song song rồi viết một báo cáo mà câu nào cũng có trích dẫn (xem [Research nhiều nguồn](#research-nhiều-nguồn)). Từ Phase 4 có các lớp bảo vệ:
+Phiên bản 1.0 (xem [CHANGELOG.md](CHANGELOG.md)). RustPilot có dòng lệnh và giao diện web, chạy trên một máy hoặc thành cụm nhiều worker (xem [Chạy dạng cụm](#chạy-dạng-cụm)). Agent lập kế hoạch, tự kiểm tra câu trả lời, phục hồi lỗi, nhìn ảnh chụp màn hình và ghi nhớ theo từng trang web. Phase 5 thêm **chế độ research**: nhiều agent đọc nhiều nguồn song song rồi viết một báo cáo mà câu nào cũng có trích dẫn (xem [Research nhiều nguồn](#research-nhiều-nguồn)). Từ Phase 4 có các lớp bảo vệ:
 
 - người duyệt các thao tác hệ trọng;
 - người dùng cầm lái trình duyệt khi cần;
@@ -151,6 +151,37 @@ cargo run -p rustpilot -- gc --task <mã task>       # xoá ảnh của một ta
 ```
 
 `serve` tự xoá ảnh cũ hơn 30 ngày (kiểm tra 6 giờ một lần). Qua API, `DELETE /api/v1/tasks/{id}/screenshots` xoá ảnh của một task.
+
+## Chạy dạng cụm
+
+Khi một máy không đủ, tách thành hai vai trò:
+
+- `rustpilot serve --nats nats://…`: API, giao diện web, điều phối;
+- nhiều `rp-worker`: mỗi worker chạy agent và Chromium.
+
+Hai vai trò nói chuyện qua NATS JetStream; dữ liệu nằm trong Postgres và S3.
+
+- Worker chết thì task chạy tiếp trên worker khác từ checkpoint của bước cuối.
+- Nâng cấp từng worker một (drain) không làm dừng task.
+
+```sh
+export RP_CHECKPOINT_KEY=$(head -c32 /dev/urandom | base64) ANTHROPIC_API_KEY=…
+docker compose -f deploy/docker/compose.cluster.yaml up -d --build --scale worker=2
+```
+
+Trên Kubernetes dùng Helm chart `deploy/helm/rustpilot`:
+
+- autoscale worker theo hàng đợi (KEDA);
+- NetworkPolicy;
+- giám sát Prometheus.
+
+Cài đặt, nâng cấp, sao lưu và xử lý sự cố: [docs/runbooks/](docs/runbooks/README.md). Dashboard và cảnh báo: [deploy/observability/](deploy/observability/README.md).
+
+Sao lưu database trên một máy, kể cả khi server đang chạy:
+
+```sh
+cargo run -p rustpilot -- db backup /backup/rustpilot-$(date +%F) --data-dir rustpilot-data
+```
 
 ## An toàn
 

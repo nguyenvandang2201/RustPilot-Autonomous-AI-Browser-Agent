@@ -11,6 +11,8 @@ use axum::extract::ws::{Message, Utf8Bytes};
 use rp_core::{EventEnvelope, TaskEvent, TaskId};
 use rp_protocol::{Highlight, ServerMsg};
 use rp_store::Store;
+
+use crate::metrics::Metrics;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// Messages a subscriber of one task receives in order.
@@ -123,6 +125,7 @@ pub(crate) struct Hub {
     global: broadcast::Sender<Message>,
     writer: mpsc::UnboundedSender<WriteJob>,
     pub events_written: Arc<AtomicU64>,
+    pub metrics: Metrics,
 }
 
 impl Hub {
@@ -143,6 +146,7 @@ impl Hub {
             global,
             writer,
             events_written,
+            metrics: Metrics::new(),
         })
     }
 
@@ -166,6 +170,7 @@ impl Hub {
 
     /// Records an event: live subscribers get it now, the store shortly after.
     pub fn publish(&self, env: &EventEnvelope) {
+        self.metrics.event(env, crate::runner::now_ms());
         if let Some(ch) = self.channel(env.task_id) {
             let mut log = ch.log();
             log.events.push(env.clone());

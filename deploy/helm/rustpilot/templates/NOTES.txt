@@ -1,0 +1,11 @@
+RustPilot {{ .Chart.AppVersion }} is installed.
+
+- Server: service {{ include "rustpilot.name" . }}-server, port {{ .Values.server.service.port }}. Put an
+  ingress with HTTPS in front of it (the server trusts X-Forwarded-For).
+- Workers: deployment {{ include "rustpilot.name" . }}-worker{{ if .Values.autoscaling.enabled }}, scaled by KEDA on stream {{ include "rustpilot.jobsStream" . }}{{ end }}.
+
+Create the first admin:
+  kubectl exec deploy/{{ include "rustpilot.name" . }}-server -- rustpilot user add admin --role admin --data-dir /data
+
+Secrets are read from the Secret "{{ .Values.secrets.existingSecret }}"; without RP_CHECKPOINT_KEY
+checkpoints are stored unencrypted in NATS. See docs/runbooks/cluster.md.

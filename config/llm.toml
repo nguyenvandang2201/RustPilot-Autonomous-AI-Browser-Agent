@@ -12,6 +12,10 @@ provider = "anthropic"
 model = "claude-opus-5-5"
 effort = "medium"
 max_tokens = 32000
+# Cost levers (per role, here and in the judge):
+# cache_ttl = "1h"   # keep the prompt cache an hour (writes cost 2x input instead of 1.25x);
+#                    # worth it when tasks wait for approvals or slow pages for minutes.
+# speed = "fast"     # fast mode: up to 2.5x faster output at 2x the price.
 
 [profiles.claude.judge]
 model = "claude-opus-5-5"
@@ -34,7 +38,8 @@ model = "qwen3:32b"
 max_tokens = 2048
 
 # USD per million tokens. A model id matches the longest key it starts with.
-# cache_write is the 5-minute cache write (1.25 x input).
+# cache_write is the 5-minute cache write (1.25 x input); cache_write_1h (default 2 x input)
+# the hour-long one. fast_multiplier (default 2) prices fast-mode requests.
 [pricing."claude-opus-5-5"]
 input = 4.0
 output = 20.0

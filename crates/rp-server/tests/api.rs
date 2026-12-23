@@ -118,6 +118,32 @@ async fn a_task_runs_and_its_whole_history_can_be_read() {
         "{text}"
     );
     assert!(text.contains("rustpilot_events_written_total"), "{text}");
+    // Counted when the task ended: its final state, its steps, its model usage.
+    assert!(
+        text.contains("rustpilot_tasks_finished_total{state=\"succeeded\"} 1\n"),
+        "{text}"
+    );
+    let steps = task["steps"].as_u64().unwrap();
+    assert!(steps > 0);
+    assert!(
+        text.contains(&format!("rustpilot_task_steps_total {steps}\n")),
+        "{text}"
+    );
+    assert!(
+        text.contains("rustpilot_task_duration_seconds_count 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rustpilot_llm_tokens_total{kind=\"cache_read\"}"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "rustpilot_event_delay_seconds_count {}\n",
+            events.len()
+        )),
+        "{text}"
+    );
     t.server.shutdown().await;
 }
 

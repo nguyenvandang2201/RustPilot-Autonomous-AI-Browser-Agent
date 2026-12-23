@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+#
+# A RustPilot worker (`rp-worker`) with Chromium, run as a non-root user with Chrome's own
+# sandbox on (see README.md for the seccomp profile it needs).
+#
+#   docker build -f deploy/docker/Dockerfile.worker -t rustpilot-worker:local .
+
+# ---- build ----------------------------------------------------------------------------
+FROM rust:1.100.1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p rp-worker \
+ && install -D target/release/rp-worker /out/rp-worker
+
+# ---- run ------------------------------------------------------------------------------
+FROM debian:bookworm-slim
+# Chromium, fonts for Vietnamese and CJK pages, CA certificates, and tini to reap
+# Chrome's child processes.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      chromium ca-certificates tini fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --user-group --create-home --home-dir /home/rustpilot \
+      --shell /usr/sbin/nologin rustpilot
+COPY --from=build /out/rp-worker /usr/local/bin/rp-worker
+
+ENV RP_CHROME_PATH=/usr/bin/chromium \
+    HOME=/home/rustpilot \
+    RP_RUNS_DIR=/tmp/runs \
+    RP_HEALTH_BIND=0.0.0.0:9090 \
+    RUST_LOG=info
+USER 10001:10001
+WORKDIR /home/rustpilot
+EXPOSE 9090
+# SIGTERM drains the worker: no new tasks, RP_DRAIN_GRACE seconds for the running ones,
+# then the rest go to other workers.
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/rp-worker"]

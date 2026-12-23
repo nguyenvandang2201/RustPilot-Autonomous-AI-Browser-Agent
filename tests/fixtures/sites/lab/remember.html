@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Remember</title>
+</head>
+<body style="font-family: sans-serif; margin: 24px">
+<h1>What this browser remembers</h1>
+<p id="seen"></p>
+<script>
+// Only reads: the cookie and localStorage left by storage.html (or by a restored snapshot).
+document.getElementById("seen").textContent =
+  "cookie=[" + document.cookie + "] storage=[" + localStorage.getItem("who") + "]";
+</script>
+</body>
+</html>

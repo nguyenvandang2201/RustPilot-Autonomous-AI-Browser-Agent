@@ -46,6 +46,9 @@ use crate::tab::Tab;
 use crate::takeover::TakeoverHandle;
 use crate::{capture, input, js, wait};
 
+mod snapshot;
+pub use snapshot::{OriginStorage, SessionSnapshot};
+
 const GET_PAGE_TEXT_CHARS: usize = 50_000;
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);

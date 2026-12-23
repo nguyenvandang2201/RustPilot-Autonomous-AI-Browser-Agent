@@ -52,6 +52,13 @@ impl LlmConfig {
             None => DEFAULT_TOML.to_owned(),
         };
         let config: Self = toml::from_str(&text).map_err(|e| LlmError::Config(e.to_string()))?;
+        for (name, p) in &config.profiles {
+            for (role, settings) in [("actor", &p.actor), ("judge", &p.judge)] {
+                settings
+                    .check()
+                    .map_err(|e| LlmError::Config(format!("profile `{name}`, {role}: {e}")))?;
+            }
+        }
         if !config.profiles.contains_key(&config.default_profile) {
             return Err(LlmError::Config(format!(
                 "default_profile `{}` is not defined",

@@ -14,5 +14,6 @@ pub use openai::OpenAiProvider;
 pub use replay::{RecordingProvider, ReplayProvider};
 pub use types::{
     AssistantTurn, ClearToolUses, ContextPolicy, CustomTool, LlmError, LlmProvider, LlmSession,
-    ModelSettings, Pricing, SessionSetup, StopReason, StructuredRequest, Usage, WebSearch,
+    ModelSettings, Pricing, SessionSetup, SessionState, StopReason, StructuredRequest, Usage,
+    WebSearch,
 };

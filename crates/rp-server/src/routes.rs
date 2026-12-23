@@ -175,7 +175,9 @@ pub(crate) async fn get_report(
         .report(id, format)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&a.path)
+    let bytes = state
+        .store
+        .read_artifact(&a)
         .await
         .map_err(|_| ApiError::NotFound)?;
     // Always a download (never shown inline), with its real type for API clients.
@@ -400,7 +402,9 @@ pub(crate) async fn approval_screenshot(
         .artifact(&artifact)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&a.path)
+    let bytes = state
+        .store
+        .read_artifact(&a)
         .await
         .map_err(|_| ApiError::NotFound)?;
     Ok(file_response(bytes, &a.mime))
@@ -447,7 +451,9 @@ pub(crate) async fn screenshot(
         .screenshot(id, step)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&artifact.path)
+    let bytes = state
+        .store
+        .read_artifact(&artifact)
         .await
         .map_err(|_| ApiError::NotFound)?;
     Ok(file_response(bytes, &artifact.mime))
@@ -490,7 +496,9 @@ pub(crate) async fn artifact(
         return Err(ApiError::NotFound);
     }
     let a = state.store.artifact(&id).await?.ok_or(ApiError::NotFound)?;
-    let bytes = tokio::fs::read(&a.path)
+    let bytes = state
+        .store
+        .read_artifact(&a)
         .await
         .map_err(|_| ApiError::NotFound)?;
     Ok(file_response(bytes, &a.mime))
@@ -533,6 +541,10 @@ pub(crate) async fn metrics(
         "# HELP rustpilot_events_written_total Events stored.\n# TYPE rustpilot_events_written_total counter\nrustpilot_events_written_total {}\n",
         state.hub.events_written.load(Ordering::Relaxed)
     ));
+    state.hub.metrics.render(&mut out);
+    if let Some(cluster) = &state.config.cluster {
+        out.push_str(&crate::cluster::metrics(cluster).await);
+    }
     let mut r = out.into_response();
     r.headers_mut().insert(
         header::CONTENT_TYPE,

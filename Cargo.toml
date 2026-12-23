@@ -6,7 +6,7 @@ default-members = ["crates/*", "bins/*"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.0.1"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.94.1"
 publish = false
@@ -28,14 +28,18 @@ rp-protocol = { path = "crates/rp-protocol" }
 rp-research = { path = "crates/rp-research" }
 rp-server = { path = "crates/rp-server" }
 rp-store = { path = "crates/rp-store" }
+rp-telemetry = { path = "crates/rp-telemetry" }
 rp-testkit = { path = "crates/rp-testkit" }
 
 anthropic = "0.3"
 anyhow = "1"
 argon2 = "0.5"
+# Queue, bus, KV and object store of the cluster mode (Phase 6). aws-lc-rs, as rustls elsewhere.
+async-nats = { version = "0.53", default-features = false, features = ["aws-lc-rs", "jetstream", "kv", "object-store", "nkeys", "server_2_10", "server_2_11", "server_2_12", "server_2_14"] }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
+bytes = "1"
 chacha20poly1305 = "0.10"
 chromey = "3"
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -52,6 +56,10 @@ js-sys = "0.3"
 leptos = "0.8"
 leptos_router = "0.8"
 minijinja = "3"
+# Traces over OTLP/HTTP (Phase 6), on when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 proptest = "1.12"
 rcgen = "0.14"
 rpassword = "7"
@@ -61,7 +69,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_norway = "0.9"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "migrate", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "postgres", "any", "migrate", "macros"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "time", "sync", "fs", "io-std", "io-util", "net", "signal"] }
@@ -71,6 +79,7 @@ toml = "1"
 tower = "0.5"
 tower-http = { version = "0.7", features = ["fs"] }
 tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
 url = { version = "2.5", features = ["serde"] }

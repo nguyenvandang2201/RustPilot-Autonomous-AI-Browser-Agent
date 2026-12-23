@@ -1,0 +1,90 @@
+# Prometheus alert rules for RustPilot. Load them with `rule_files:` in prometheus.yml, or
+# let the Helm chart make a PrometheusRule from this file (monitoring.enabled=true).
+#
+# Server metrics come from /api/v1/metrics (needs an API token: see docs/runbooks/cluster.md),
+# worker metrics from :9090/metrics.
+groups:
+  - name: rustpilot
+    rules:
+      - alert: RustPilotTaskFailureRate
+        expr: |
+          sum(increase(rustpilot_tasks_finished_total{state="failed"}[30m]))
+            / clamp_min(sum(increase(rustpilot_tasks_finished_total[30m])), 1) > 0.2
+          and sum(increase(rustpilot_tasks_finished_total[30m])) >= 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: More than 20% of the tasks of the last 30 minutes failed.
+          description: >-
+            Look at the failure reasons of recent tasks (GET /api/v1/tasks?status=failed).
+            Many "llm_error" mean the model API or its credentials; many "browser_crashed"
+            mean the workers (memory, /dev/shm, seccomp).
+
+      - alert: RustPilotCostSpike
+        expr: |
+          sum(increase(rustpilot_llm_cost_usd_total[1h]))
+            > 3 * sum(increase(rustpilot_llm_cost_usd_total[1d] offset 1h)) / 24
+          and sum(increase(rustpilot_llm_cost_usd_total[1h])) > 1
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: The model spent more than three times its usual hourly amount.
+          description: >-
+            Model cost of the last hour: {{ $value | printf "%.2f" }} USD. Check the tasks with
+            the highest cost, their step counts and the cache read share on the dashboard; a
+            prompt change that breaks caching shows as a drop in cache reads.
+
+      - alert: RustPilotQueueStuck
+        expr: |
+          max(rustpilot_queue_pending) > 0
+          and sum(increase(rustpilot_tasks_finished_total[15m])) == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Tasks wait in the queue and none has ended for 15 minutes.
+          description: >-
+            Check that workers are up and connected to NATS (rustpilot_workers), that KEDA
+            scales them, and the workers' logs.
+
+      - alert: RustPilotNoWorkers
+        expr: max(rustpilot_workers) == 0 and max(rustpilot_queue_pending) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Tasks are queued but no worker is up.
+
+      - alert: RustPilotWorkersSaturated
+        expr: sum(rustpilot_worker_slots_busy) / clamp_min(sum(rustpilot_worker_slots), 1) > 0.9
+        for: 15m
+        labels: { severity: info }
+        annotations:
+          summary: Over 90% of the worker slots have been busy for 15 minutes.
+          description: The autoscaler may be at autoscaling.maxReplicas.
+
+      - alert: RustPilotEventsLate
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(rustpilot_event_delay_seconds_bucket[5m]))) > 0.3
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: Events take more than 300 ms (p95) from the workers to the server.
+          description: Look at NATS (slow consumers, disk) and the server's CPU and database.
+
+      - alert: RustPilotBrowserProcessesLeft
+        expr: |
+          rp_worker_child_processes > 15 and max_over_time(rp_worker_running[30m]) == 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: An idle worker keeps more processes than its browser needs.
+          description: >-
+            {{ $labels.instance }} has run nothing for 30 minutes but has {{ $value }}
+            processes below it: pages or browsers of ended tasks were not closed. Restart the
+            pod and report it with the worker's log.
+
+      - alert: RustPilotServerMetricsMissing
+        expr: absent(rustpilot_tasks)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: The RustPilot server is not being scraped (down, or the token is wrong).

@@ -1,0 +1,75 @@
+# A small cluster on one machine: NATS, Postgres, the server and two workers.
+#
+#   RP_CHECKPOINT_KEY=$(head -c32 /dev/urandom | base64) \
+#     docker compose -f deploy/docker/compose.cluster.yaml up --build --scale worker=2
+#
+# For a real deployment use the Helm chart (deploy/helm/rustpilot) and docs/runbooks/.
+name: rustpilot-cluster
+
+services:
+  nats:
+    image: nats:2.15-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222", "--max_payload", "8MB"]
+    volumes:
+      - nats-data:/data
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rustpilot
+      POSTGRES_DB: rustpilot
+      # Local only; set your own with POSTGRES_PASSWORD on the host.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rustpilot-local}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.server
+    image: rustpilot-server:local
+    depends_on: [nats, postgres]
+    ports:
+      - "127.0.0.1:7878:7878"
+    environment:
+      RP_NATS_URL: nats://nats:4222
+      RP_DATABASE_URL: postgres://rustpilot:${POSTGRES_PASSWORD:-rustpilot-local}@postgres/rustpilot
+    command: ["serve", "--bind", "0.0.0.0:7878", "--allow-remote", "--data-dir", "/data",
+              "--web-dir", "/usr/share/rustpilot/web"]
+    volumes:
+      - server-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.worker
+    image: rustpilot-worker:local
+    depends_on: [nats]
+    environment:
+      - RP_NATS_URL=nats://nats:4222
+      - RP_WORKER_SLOTS=2
+      # Passed through from the host when set; never written into this file.
+      - ANTHROPIC_API_KEY
+      - RP_CHECKPOINT_KEY
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g,mode=1777
+      - /home/rustpilot:size=256m,uid=10001,gid=10001,mode=0700
+    shm_size: "1gb"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./chrome-seccomp.json
+    stop_grace_period: 150s
+    restart: unless-stopped
+
+volumes:
+  nats-data:
+  pg-data:
+  server-data:

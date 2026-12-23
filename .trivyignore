@@ -1,0 +1,5 @@
+# Vulnerabilities the release scan (.github/workflows/release.yml) accepts, one ID a line,
+# each with the reason and the date to look again. Example:
+#
+#   # chromium: fixed upstream, Debian package not out yet; recheck 2027-01-15
+#   CVE-2026-00000

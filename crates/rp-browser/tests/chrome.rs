@@ -1104,3 +1104,57 @@ async fn screenshot_resize_encode_is_fast() {
     }
     lab.finish().await;
 }
+
+/// Phase 6: the tabs, cookies and localStorage of a session go to another (empty) session,
+/// as when a task moves to another worker.
+#[tokio::test]
+#[ignore = "requires Chrome (RP_CHROME_PATH)"]
+async fn a_session_snapshot_restores_tabs_cookies_and_storage() {
+    let mut lab = Lab::blank(true).await;
+    let storage = lab.server.url("lab/storage.html");
+    let remember = lab.server.url("lab/remember.html");
+    let index = lab.server.url("lab/index.html");
+    lab.ok("navigate", json!({ "url": storage })).await;
+    lab.ok("navigate", json!({ "url": remember })).await;
+    assert_eq!(
+        lab.session().text_of("#seen").await.unwrap(),
+        "cookie=[who=a] storage=[a]"
+    );
+    lab.ok("new_tab", json!({})).await;
+    lab.ok("navigate", json!({ "url": index })).await;
+    lab.ok("switch_tab", json!({ "tab_id": "tab-1" })).await;
+
+    let snap = lab.session().export_state().await.unwrap();
+    assert_eq!(snap.tabs, [remember.clone(), index.clone()]);
+    assert_eq!(snap.active, Some(0));
+    assert!(snap.cookies.iter().any(|c| c["name"] == "who"));
+    assert_eq!(snap.local_storage.len(), 1);
+    assert!(
+        !format!("{snap:?}").contains("who=a"),
+        "values stay out of logs"
+    );
+
+    // A fresh session knows nothing until the snapshot is restored.
+    let mut other = lab
+        .browser
+        .as_ref()
+        .unwrap()
+        .new_session(SessionOptions {
+            policy: Arc::new(RulePolicy::new(PolicyConfig::load("test").unwrap())),
+            approver: lab.approver.clone(),
+            download_dir: lab.downloads.0.join("other"),
+            features: SessionFeatures::default(),
+        })
+        .await
+        .unwrap();
+    other.restore_state(&snap).await.unwrap();
+    assert_eq!(other.tab_count(), 2);
+    let (url, _) = other.active_page().await.unwrap();
+    assert_eq!(url, remember);
+    assert_eq!(
+        other.text_of("#seen").await.unwrap(),
+        "cookie=[who=a] storage=[a]"
+    );
+    other.close().await;
+    lab.finish().await;
+}

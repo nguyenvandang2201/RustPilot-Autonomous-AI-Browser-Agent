@@ -20,6 +20,7 @@ fn settings() -> ModelSettings {
         model: "claude-opus-5-5".into(),
         effort: Some("medium".into()),
         max_tokens: 32000,
+        ..Default::default()
     }
 }
 
@@ -31,6 +32,8 @@ fn pricing() -> BTreeMap<String, Pricing> {
             output: 20.0,
             cache_read: 0.2,
             cache_write: 5.0,
+            cache_write_1h: None,
+            fast_multiplier: None,
         },
     )])
 }
@@ -574,4 +577,145 @@ async fn real_http_errors_from_the_api_are_classified() {
         assert!(e.is_retryable(), "{status}: {e}");
     }
     assert_eq!(session.next_turn().await.unwrap().text, "recovered");
+}
+
+/// Phase 6: a conversation saved on one worker goes on on another exactly as it was: the
+/// same body (thinking and tool blocks verbatim), the same beta headers, the pending notes.
+#[tokio::test]
+async fn a_saved_conversation_goes_on_verbatim_elsewhere() {
+    let first = MockHttpClient::new();
+    first.push_events(events(
+        &BetaMessage::mock([call(
+            "toolu_1",
+            "navigate",
+            json!({ "url": "shop.test" }),
+            true,
+        )]),
+        usage(100, 20, 0, 0),
+    ));
+    first.push_events(events(&BetaMessage::mock("Done."), usage(10, 5, 0, 0)));
+    let provider = ClaudeProvider::with_client(first.client(), pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![tools::ask_human()],
+            settings: settings(),
+            web_search: None,
+            context: ContextPolicy {
+                clear_tool_uses: None,
+                compact_at_tokens: Some(150_000),
+            },
+        })
+        .unwrap();
+    let turn = session.next_turn().await.unwrap();
+    session.push_tool_results(&[ToolOutcome::text(&turn.tool_calls[0], "Navigated.")]);
+    session.push_system("A note not sent yet.");
+
+    // Saved, written out as JSON, and read back by another process.
+    let state = session.state().unwrap();
+    assert_eq!(state.provider, "anthropic");
+    assert_eq!(state.messages.len(), 3, "task, tool use, tool results");
+    let saved = serde_json::to_string(&state).unwrap();
+
+    let second = MockHttpClient::new();
+    second.push_events(events(&BetaMessage::mock("Done."), usage(10, 5, 0, 0)));
+    let other = ClaudeProvider::with_client(second.client(), pricing());
+    let mut resumed = other.resume(serde_json::from_str(&saved).unwrap()).unwrap();
+
+    session.next_turn().await.unwrap();
+    resumed.next_turn().await.unwrap();
+    let (a, b) = (&first.requests()[1], &second.requests()[0]);
+    assert_eq!(a.json(), b.json());
+    assert_eq!(a.header("anthropic-beta"), b.header("anthropic-beta"));
+    assert!(a.json().to_string().contains("A note not sent yet."));
+
+    // A conversation of another provider is refused.
+    let mut wrong = state.clone();
+    wrong.provider = "openai".into();
+    assert!(matches!(other.resume(wrong), Err(LlmError::Config(_))));
+}
+
+#[tokio::test]
+async fn the_hour_long_cache_and_fast_mode_are_asked_for_and_priced() {
+    let mock = MockHttpClient::new();
+    // 3000 tokens written to the cache, 2000 of them for an hour.
+    let mut u = usage(1000, 200, 0, 3000);
+    u["cache_creation"] =
+        json!({ "ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 2000 });
+    mock.push_events(events(&BetaMessage::mock("Done."), u));
+    let provider = ClaudeProvider::with_client(mock.client(), pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![],
+            settings: ModelSettings {
+                cache_ttl: Some("1h".into()),
+                speed: Some("fast".into()),
+                ..settings()
+            },
+            web_search: None,
+            context: Default::default(),
+        })
+        .unwrap();
+    let turn = session.next_turn().await.unwrap();
+    let body = mock.requests()[0].json();
+    assert_eq!(
+        body["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    assert_eq!(body["speed"], "fast");
+    assert!(body.get("temperature").is_none());
+    // (1000 × 4 + 200 × 20 + 1000 × 5 + 2000 × 8) / 1e6, twice in fast mode.
+    let standard = (1000.0 * 4.0 + 200.0 * 20.0 + 1000.0 * 5.0 + 2000.0 * 8.0) / 1e6;
+    assert!(
+        (turn.usage.cost_usd - 2.0 * standard).abs() < 1e-9,
+        "{}",
+        turn.usage.cost_usd
+    );
+
+    // By default: the five-minute cache, standard speed.
+    let mock = MockHttpClient::new();
+    mock.push_events(events(&BetaMessage::mock("Done."), usage(10, 5, 0, 0)));
+    let provider = ClaudeProvider::with_client(mock.client(), pricing());
+    let mut session = provider
+        .start(SessionSetup {
+            system: "s".into(),
+            task: "t".into(),
+            tools: vec![],
+            settings: settings(),
+            web_search: None,
+            context: Default::default(),
+        })
+        .unwrap();
+    session.next_turn().await.unwrap();
+    let body = mock.requests()[0].json();
+    assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
+    assert!(body.get("speed").is_none());
+}
+
+#[test]
+fn unknown_cost_settings_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("llm.toml");
+    for (field, value) in [
+        ("cache_ttl", "\"2h\""),
+        ("speed", "\"turbo\""),
+        ("effort", "\"huge\""),
+    ] {
+        std::fs::write(
+            &path,
+            format!(
+                "default_profile = \"c\"\n[profiles.c]\nprovider = \"anthropic\"\n\
+                 [profiles.c.actor]\nmodel = \"claude-opus-5-5\"\nmax_tokens = 100\n{field} = {value}\n\
+                 [profiles.c.judge]\nmodel = \"claude-opus-5-5\"\nmax_tokens = 100\n"
+            ),
+        )
+        .unwrap();
+        let err = rp_llm::LlmConfig::load(Some(&path))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(field), "{err}");
+    }
 }

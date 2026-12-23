@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use anthropic::Client;
 use anthropic::types::beta::messages::{
-    BetaBrowserToolset20260801, BetaCacheControl, BetaContentBlock, BetaContextManagementConfig,
+    BetaBrowserToolset20260801, BetaCacheControl, BetaCacheControlEphemeral,
+    BetaCacheControlEphemeralTtl, BetaContentBlock, BetaContextManagementConfig,
     BetaContextManagementConfigEdit, BetaEffortLevel, BetaFallbacksParam, BetaJsonOutputFormat,
-    BetaMessage, BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaThinkingConfigAdaptive,
-    BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool, BetaToolInputSchema,
-    BetaToolResultBlockParam, BetaToolResultBlockParamContentItem, BetaWebSearchTool20260318,
-    MessageCreateParams,
+    BetaMessage, BetaMessageParam, BetaOutputConfig, BetaSpeed, BetaStopReason,
+    BetaThinkingConfigAdaptive, BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaTool,
+    BetaToolInputSchema, BetaToolResultBlockParam, BetaToolResultBlockParamContentItem,
+    BetaWebSearchTool20260318, MessageCreateParams,
 };
 use async_trait::async_trait;
 use rp_core::{ContentBlock, ToolCall, ToolOutcome};
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::types::{
     AssistantTurn, ContextPolicy, LlmError, LlmProvider, LlmSession, Pricing, SessionSetup,
-    StopReason, StructuredRequest, Usage,
+    SessionState, StopReason, StructuredRequest, Usage,
 };
 
 /// Beta header for server-side fallbacks after a refusal.
@@ -62,22 +63,39 @@ fn effort(level: Option<&str>) -> Option<BetaEffortLevel> {
     })
 }
 
-fn usage_of(reply: &BetaMessage, pricing: &BTreeMap<String, Pricing>) -> Usage {
+fn usage_of(reply: &BetaMessage, pricing: &BTreeMap<String, Pricing>, fast: bool) -> Usage {
     let u = &reply.usage;
     let n = |v: i64| u64::try_from(v).unwrap_or(0);
     let input = n(u.input_tokens);
     let output = n(u.output_tokens);
     let read = n(u.cache_read_input_tokens.unwrap_or(0));
     let write = n(u.cache_creation_input_tokens.unwrap_or(0));
+    // The hour-long cache is priced apart; without the split every write is a 5-minute one.
+    let write_1h = u
+        .cache_creation
+        .as_ref()
+        .map_or(0, |c| n(c.ephemeral_1h_input_tokens))
+        .min(write);
     let model = reply.model.to_string();
-    let cost = crate::config::price_for(pricing, &model)
-        .map_or(0.0, |p| p.cost(input, output, read, write));
+    let cost = crate::config::price_for(pricing, &model).map_or(0.0, |p| {
+        p.cost_of(input, output, read, write - write_1h, write_1h, fast)
+    });
     Usage {
         input_tokens: input,
         output_tokens: output,
         cache_read_tokens: read,
         cache_write_tokens: write,
         cost_usd: cost,
+    }
+}
+
+/// The cache breakpoint of a conversation, living `ttl` (`1h`, else five minutes).
+fn cache_control(ttl: Option<&str>) -> BetaCacheControl {
+    match ttl {
+        Some("1h") => BetaCacheControl::Ephemeral(
+            BetaCacheControlEphemeral::new().ttl(BetaCacheControlEphemeralTtl::OneHour),
+        ),
+        _ => BetaCacheControl::ephemeral(),
     }
 }
 
@@ -212,14 +230,19 @@ impl ClaudeProvider {
         if let Some(e) = effort(settings.effort.as_deref()) {
             config = config.effort(e);
         }
-        MessageCreateParams::new(
+        let params = MessageCreateParams::new(
             settings.model.clone(),
             messages,
             i64::from(settings.max_tokens),
         )
         .add_beta(FALLBACK_BETA)
         .fallbacks(BetaFallbacksParam::Default)
-        .output_config(config)
+        .output_config(config);
+        if settings.fast() {
+            params.speed(BetaSpeed::Fast)
+        } else {
+            params
+        }
     }
 }
 
@@ -242,7 +265,7 @@ impl LlmProvider for ClaudeProvider {
                     .display(BetaThinkingDisplayMode::from_raw("summarized")),
             ))
             // Top-level auto-caching: the breakpoint follows the end of the growing history.
-            .cache_control(BetaCacheControl::ephemeral())
+            .cache_control(cache_control(setup.settings.cache_ttl.as_deref()))
             .add_tool(BetaBrowserToolset20260801::new());
         if let Some((config, betas)) = context_management(&setup.context) {
             for b in betas {
@@ -284,7 +307,7 @@ impl LlmProvider for ClaudeProvider {
         if let Some(e) = effort(request.settings.effort.as_deref()) {
             config = config.effort(e);
         }
-        let params = MessageCreateParams::new(
+        let mut params = MessageCreateParams::new(
             request.settings.model.clone(),
             [BetaMessageParam::user(request.prompt)],
             i64::from(request.settings.max_tokens),
@@ -293,9 +316,12 @@ impl LlmProvider for ClaudeProvider {
         .add_beta(FALLBACK_BETA)
         .fallbacks(BetaFallbacksParam::Default)
         .output_config(config);
+        if request.settings.fast() {
+            params = params.speed(BetaSpeed::Fast);
+        }
         let mut reply = stream(&self.client, &params).await?;
         drop_refused_attempt(&mut reply);
-        let usage = usage_of(&reply, &self.pricing);
+        let usage = usage_of(&reply, &self.pricing, request.settings.fast());
         if stop_of(reply.stop_reason.as_ref()) == StopReason::Refusal {
             return Err(LlmError::Api("the model refused the request".into()));
         }
@@ -303,6 +329,49 @@ impl LlmProvider for ClaudeProvider {
         let value = serde_json::from_str(&text)
             .map_err(|e| LlmError::Decode(format!("structured output is not JSON: {e}")))?;
         Ok((value, usage))
+    }
+
+    fn resume(&self, state: SessionState) -> Result<Box<dyn LlmSession>, LlmError> {
+        if state.provider != self.name() {
+            return Err(LlmError::Config(format!(
+                "a conversation of {} cannot go on with Claude",
+                state.provider
+            )));
+        }
+        let bad = |what: &str| LlmError::Config(format!("the saved conversation has no {what}"));
+        let mut body = state
+            .head
+            .get("params")
+            .cloned()
+            .ok_or_else(|| bad("params"))?;
+        body.as_object_mut()
+            .ok_or_else(|| bad("params object"))?
+            .insert("messages".into(), Value::Array(state.messages));
+        let mut params: MessageCreateParams = serde_json::from_value(body)
+            .map_err(|e| LlmError::Config(format!("the saved conversation cannot be read: {e}")))?;
+        // Beta headers are not part of the body.
+        params.betas = state
+            .head
+            .get("betas")
+            .cloned()
+            .and_then(|b| serde_json::from_value(b).ok());
+        let pending_notes = state
+            .head
+            .get("pending_notes")
+            .cloned()
+            .and_then(|n| serde_json::from_value(n).ok())
+            .unwrap_or_default();
+        let last_role = match state.head.get("last_role").and_then(Value::as_str) {
+            Some("assistant") => Role::Assistant,
+            _ => Role::User,
+        };
+        Ok(Box::new(ClaudeSession {
+            client: self.client.clone(),
+            pricing: self.pricing.clone(),
+            params,
+            last_role,
+            pending_notes,
+        }))
     }
 }
 
@@ -369,7 +438,11 @@ impl LlmSession for ClaudeSession {
             .content
             .retain(|b| !matches!(b, BetaContentBlock::Text(t) if t.text.is_empty()));
 
-        let usage = usage_of(&reply, &self.pricing);
+        let fast = matches!(
+            self.params.speed,
+            anthropic::Nullable::Some(BetaSpeed::Fast)
+        );
+        let usage = usage_of(&reply, &self.pricing, fast);
         let stop = stop_of(reply.stop_reason.as_ref());
         let thinking = reply
             .content
@@ -440,5 +513,26 @@ impl LlmSession for ClaudeSession {
 
     fn transcript(&self) -> Value {
         serde_json::to_value(&self.params).unwrap_or(Value::Null)
+    }
+
+    fn state(&self) -> Option<SessionState> {
+        let mut params = serde_json::to_value(&self.params).ok()?;
+        let messages = match params.as_object_mut()?.remove("messages")? {
+            Value::Array(m) => m,
+            _ => return None,
+        };
+        Some(SessionState {
+            provider: "anthropic".into(),
+            head: json!({
+                "params": params,
+                "betas": serde_json::to_value(&self.params.betas).ok()?,
+                "pending_notes": self.pending_notes,
+                "last_role": match self.last_role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                },
+            }),
+            messages,
+        })
     }
 }

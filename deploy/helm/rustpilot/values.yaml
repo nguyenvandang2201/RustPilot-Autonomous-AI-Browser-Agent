@@ -1,0 +1,118 @@
+# RustPilot cluster mode. NATS (with JetStream), Postgres and an S3 bucket are not part of
+# this chart: point to yours below. See docs/runbooks/cluster.md.
+
+image:
+  server: ghcr.io/nguyenvandang2201/rustpilot-server
+  worker: ghcr.io/nguyenvandang2201/rustpilot-worker
+  # Default: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+nats:
+  url: nats://nats:4222
+  # Keeps this release apart from others on the same NATS (a-z, 0-9, _).
+  namespace: ""
+  # 3 on a NATS cluster of three servers.
+  replicas: 1
+  # A Secret with a `creds` key (user JWT and NKey seed), mounted for the pods.
+  credsSecret: ""
+  # A Secret with `ca.crt` (and `tls.crt`/`tls.key` for mutual TLS).
+  tlsSecret: ""
+  # The monitoring endpoint (host:8222) KEDA reads the queue depth from.
+  monitoringEndpoint: nats.default.svc.cluster.local:8222
+  # The NATS account of the streams ($G without accounts).
+  account: "$G"
+
+# Secrets come from an existing Secret, never from values. Its keys, each optional:
+#   ANTHROPIC_API_KEY   Claude key (or mount an `ant auth login` profile instead)
+#   RP_CHECKPOINT_KEY   32 bytes in base64: encrypts checkpoints (cookies, conversations)
+#   RP_DATABASE_URL     postgres://user:password@host/db
+#   RP_S3_ACCESS_KEY / RP_S3_SECRET_KEY
+#   RP_VAULT_PASSPHRASE
+secrets:
+  existingSecret: rustpilot
+
+server:
+  # One coordinator in v1.0 (it follows every task's events).
+  replicas: 1
+  s3:
+    bucket: ""
+    endpoint: ""
+    region: us-east-1
+    prefix: ""
+  approvalTimeoutSecs: 300
+  extraArgs: []
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  service:
+    type: ClusterIP
+    port: 7878
+  # Pods allowed to reach the server (the ingress controller); empty: any pod.
+  ingressFrom: []
+  persistence:
+    # Holds only the coordinator's scratch copy of screenshots when S3 is used.
+    size: 1Gi
+    storageClass: ""
+
+worker:
+  slots: 2
+  # Seconds the running tasks may take to finish when a pod stops (rolling upgrade, scale
+  # down); the rest move to other workers.
+  drainGraceSecs: 120
+  approvalTimeoutSecs: 300
+  maxAttempts: 3
+  resources:
+    requests: { cpu: "1", memory: 2Gi }
+    limits: { memory: 4Gi }
+  # Chrome's sandbox needs user namespaces. Install deploy/docker/chrome-seccomp.json on the
+  # nodes (kubelet seccomp directory) as below, or set chromeNoSandbox (weaker isolation).
+  seccompProfile:
+    type: Localhost
+    localhostProfile: rustpilot/chrome-seccomp.json
+  chromeNoSandbox: false
+  # Workers reach the web only through this proxy when set (policy egress); the network
+  # policy then allows nothing else outside the cluster.
+  egressProxy: ""
+  extraArgs: []
+
+autoscaling:
+  # KEDA ScaledObject on the queue's backlog (needs KEDA in the cluster).
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 20
+  # Waiting tasks per worker replica before another starts.
+  lagThreshold: 2
+  cooldownSeconds: 300
+
+networkPolicy:
+  enabled: true
+  # Where NATS, Postgres and S3 run, for the egress rules (pod and namespace labels).
+  natsSelector: { app.kubernetes.io/name: nats }
+  postgresSelector: { app.kubernetes.io/name: postgresql }
+  # Address blocks that are the cluster's own network: workers may not reach them except
+  # NATS (the web outside is allowed unless egressProxy is set).
+  clusterCIDRs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+  # More egress rules for both pods: the egress proxy, the OTLP collector, S3 inside the
+  # cluster. Example: [{to: [{podSelector: {matchLabels: {app: squid}}}], ports: [{port: 3128}]}]
+  extraEgress: []
+
+podDisruptionBudget:
+  maxUnavailable: 1
+
+# Prometheus Operator objects: a ServiceMonitor for the server, a PodMonitor for the
+# workers and a PrometheusRule with deploy/observability/alerts.yaml. The Grafana dashboard
+# is deploy/observability/grafana-dashboard.json.
+monitoring:
+  enabled: false
+  # Labels the Prometheus picks monitors by, e.g. { release: kube-prometheus-stack }.
+  labels: {}
+  interval: 30s
+  # The server's /api/v1/metrics needs an API token (`rustpilot token create <viewer>`),
+  # kept under this key of secrets.existingSecret.
+  tokenKey: RP_METRICS_TOKEN
+  # Where Prometheus runs, to let it reach the workers' :9090 through the network policy.
+  prometheusNamespaceSelector: { kubernetes.io/metadata.name: monitoring }
+
+# OTLP/HTTP endpoint for traces (http://jaeger-collector:4318); empty: off.
+otlpEndpoint: ""

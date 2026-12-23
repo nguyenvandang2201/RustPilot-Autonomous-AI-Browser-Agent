@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use rp_core::{ToolCall, ToolOutcome};
 use rp_llm::{
-    AssistantTurn, LlmError, LlmProvider, LlmSession, SessionSetup, StopReason, StructuredRequest,
-    Usage,
+    AssistantTurn, LlmError, LlmProvider, LlmSession, SessionSetup, SessionState, StopReason,
+    StructuredRequest, Usage,
 };
 use serde_json::{Value, json};
 
@@ -171,6 +171,7 @@ impl LlmProvider for ScriptedProvider {
 
     fn start(&self, setup: SessionSetup) -> Result<Box<dyn LlmSession>, LlmError> {
         let task = setup.task.clone();
+        let saved = setup_json(&setup);
         if let Ok(mut s) = self.setups.lock() {
             s.push(setup);
         }
@@ -178,12 +179,21 @@ impl LlmProvider for ScriptedProvider {
             steps: Arc::clone(&self.steps),
             errors: Arc::clone(&self.errors),
             task,
+            setup: saved,
             turn: 0,
             results: Vec::new(),
             notes: Vec::new(),
             log: vec![],
             delay: std::time::Duration::ZERO,
         }))
+    }
+
+    /// Goes on with the rest of the same script.
+    fn resume(&self, state: SessionState) -> Result<Box<dyn LlmSession>, LlmError> {
+        let mut session = ScriptedSession::from_state(state)?;
+        session.steps = Arc::clone(&self.steps);
+        session.errors = Arc::clone(&self.errors);
+        Ok(Box::new(session))
     }
 
     async fn structured(&self, request: StructuredRequest) -> Result<(Value, Usage), LlmError> {
@@ -196,16 +206,66 @@ impl LlmProvider for ScriptedProvider {
     }
 }
 
+/// What a session was started with, as JSON (scripted sessions keep it in their state).
+fn setup_json(setup: &SessionSetup) -> Value {
+    json!({
+        "system": setup.system,
+        "task": setup.task,
+        "tools": setup.tools,
+        "settings": setup.settings,
+        "context": setup.context,
+        "web_search": setup.web_search,
+    })
+}
+
+fn setup_of(v: &Value) -> Result<SessionSetup, LlmError> {
+    let bad = |e: serde_json::Error| LlmError::Config(format!("scripted state: {e}"));
+    Ok(SessionSetup {
+        system: v["system"].as_str().unwrap_or_default().to_owned(),
+        task: v["task"].as_str().unwrap_or_default().to_owned(),
+        tools: serde_json::from_value(v["tools"].clone()).map_err(bad)?,
+        settings: serde_json::from_value(v["settings"].clone()).map_err(bad)?,
+        context: serde_json::from_value(v["context"].clone()).map_err(bad)?,
+        web_search: serde_json::from_value(v["web_search"].clone()).map_err(bad)?,
+    })
+}
+
 struct ScriptedSession {
     steps: Arc<Mutex<VecDeque<Step>>>,
     errors: Arc<Mutex<VecDeque<LlmError>>>,
     task: String,
+    setup: Value,
     turn: usize,
     results: Vec<ToolOutcome>,
     notes: Vec<String>,
     log: Vec<Value>,
     /// Waited before each turn (a model takes time; fan-out tests measure it).
     delay: std::time::Duration,
+}
+
+impl ScriptedSession {
+    /// A session from its saved state, without steps yet.
+    fn from_state(state: SessionState) -> Result<Self, LlmError> {
+        if state.provider != "scripted" {
+            return Err(LlmError::Config(format!(
+                "not a scripted conversation: {}",
+                state.provider
+            )));
+        }
+        let h = &state.head;
+        let bad = |e: serde_json::Error| LlmError::Config(format!("scripted state: {e}"));
+        Ok(Self {
+            steps: Arc::default(),
+            errors: Arc::default(),
+            task: h["setup"]["task"].as_str().unwrap_or_default().to_owned(),
+            setup: h["setup"].clone(),
+            turn: usize::try_from(h["turn"].as_u64().unwrap_or(0)).unwrap_or(0),
+            results: serde_json::from_value(h["results"].clone()).map_err(bad)?,
+            notes: serde_json::from_value(h["notes"].clone()).map_err(bad)?,
+            log: state.messages,
+            delay: std::time::Duration::from_millis(h["delay_ms"].as_u64().unwrap_or(0)),
+        })
+    }
 }
 
 #[async_trait]
@@ -257,6 +317,20 @@ impl LlmSession for ScriptedSession {
     fn transcript(&self) -> Value {
         json!({ "task": self.task, "messages": self.log })
     }
+
+    fn state(&self) -> Option<SessionState> {
+        Some(SessionState {
+            provider: "scripted".into(),
+            head: json!({
+                "setup": self.setup,
+                "turn": self.turn,
+                "results": self.results,
+                "notes": self.notes,
+                "delay_ms": u64::try_from(self.delay.as_millis()).unwrap_or(u64::MAX),
+            }),
+            messages: self.log.clone(),
+        })
+    }
 }
 
 type Route = dyn Fn(&SessionSetup) -> Vec<Step> + Send + Sync;
@@ -271,6 +345,8 @@ pub struct RoutedProvider {
     delay: std::time::Duration,
     pub setups: Arc<Mutex<Vec<SessionSetup>>>,
     pub requests: Arc<Mutex<Vec<StructuredRequest>>>,
+    /// The tasks of the sessions resumed so far.
+    pub resumed: Arc<Mutex<Vec<String>>>,
 }
 
 impl RoutedProvider {
@@ -282,6 +358,7 @@ impl RoutedProvider {
             delay: std::time::Duration::ZERO,
             setups: Arc::new(Mutex::new(Vec::new())),
             requests: Arc::new(Mutex::new(Vec::new())),
+            resumed: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -321,6 +398,7 @@ impl LlmProvider for RoutedProvider {
     fn start(&self, setup: SessionSetup) -> Result<Box<dyn LlmSession>, LlmError> {
         let steps = (self.route)(&setup);
         let task = setup.task.clone();
+        let saved = setup_json(&setup);
         if let Ok(mut s) = self.setups.lock() {
             s.push(setup);
         }
@@ -328,12 +406,30 @@ impl LlmProvider for RoutedProvider {
             steps: Arc::new(Mutex::new(steps.into())),
             errors: Arc::new(Mutex::new(VecDeque::new())),
             task,
+            setup: saved,
             turn: 0,
             results: Vec::new(),
             notes: Vec::new(),
             log: vec![],
             delay: self.delay,
         }))
+    }
+
+    /// The session's script from `route`, from the turn it had reached: a model that goes
+    /// on deterministically.
+    fn resume(&self, state: SessionState) -> Result<Box<dyn LlmSession>, LlmError> {
+        let mut session = ScriptedSession::from_state(state)?;
+        let setup = setup_of(&session.setup)?;
+        let steps: VecDeque<Step> = (self.route)(&setup)
+            .into_iter()
+            .skip(session.turn)
+            .collect();
+        session.steps = Arc::new(Mutex::new(steps));
+        session.delay = self.delay;
+        if let Ok(mut r) = self.resumed.lock() {
+            r.push(setup.task.clone());
+        }
+        Ok(Box::new(session))
     }
 
     async fn structured(&self, request: StructuredRequest) -> Result<(Value, Usage), LlmError> {

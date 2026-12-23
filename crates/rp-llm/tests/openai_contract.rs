@@ -58,6 +58,7 @@ async fn tool_calls_round_trip() {
                 model: "qwen3".into(),
                 effort: None,
                 max_tokens: 1024,
+                ..Default::default()
             },
         })
         .unwrap();
@@ -138,6 +139,7 @@ async fn http_errors_are_reported() {
                 model: "m".into(),
                 effort: None,
                 max_tokens: 10,
+                ..Default::default()
             },
         })
         .unwrap();

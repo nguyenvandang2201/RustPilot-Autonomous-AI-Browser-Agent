@@ -1,0 +1,125 @@
+name: Release
+
+# A tag v1.2.3 builds the images rustpilot (one machine), rustpilot-server and
+# rustpilot-worker, scans them, pushes them to ghcr.io, signs them without a key
+# (cosign, GitHub's OIDC identity) and publishes the Helm chart.
+#
+#   cosign verify ghcr.io/<owner>/rustpilot-worker:1.2.3 \
+#     --certificate-identity-regexp 'https://github.com/<owner>/<repo>/.github/workflows/release.yml@refs/tags/v.*' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  TRIVY_VERSION: v0.77.0
+
+jobs:
+  check:
+    name: tag matches the versions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cargo.toml and Chart.yaml carry the tag's version
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$v\"" Cargo.toml || { echo "Cargo.toml is not $v"; exit 1; }
+          grep -qx "version: $v" deploy/helm/rustpilot/Chart.yaml || { echo "Chart version is not $v"; exit 1; }
+          grep -qx "appVersion: \"$v\"" deploy/helm/rustpilot/Chart.yaml || { echo "appVersion is not $v"; exit 1; }
+
+  image:
+    name: image (${{ matrix.image }})
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: rustpilot, file: deploy/docker/Dockerfile }
+          - { image: rustpilot-server, file: deploy/docker/Dockerfile.server }
+          - { image: rustpilot-worker, file: deploy/docker/Dockerfile.worker }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+      # Built once, scanned locally, then pushed from the build cache.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          tags: ${{ matrix.image }}:scan
+          load: true
+          push: false
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      # Fails the release on a fixable HIGH or CRITICAL vulnerability. Accepted findings go
+      # in .trivyignore with a reason.
+      - name: Scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ matrix.image }}:scan
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        name: Push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          push: true
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.image }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${IMAGE,,}@$DIGEST"
+
+  chart:
+    name: helm chart
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - name: Package and push to ghcr.io/<owner>/charts
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | helm registry login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+          helm package deploy/helm/rustpilot -d "$RUNNER_TEMP"
+          helm push "$RUNNER_TEMP"/rustpilot-*.tgz "oci://$REGISTRY/${GITHUB_REPOSITORY_OWNER,,}/charts"

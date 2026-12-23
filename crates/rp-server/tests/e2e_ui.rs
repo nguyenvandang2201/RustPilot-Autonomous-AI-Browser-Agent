@@ -45,6 +45,7 @@ impl LlmSource for Scripts {
                 model: "scripted".into(),
                 effort: None,
                 max_tokens: 1000,
+                ..Default::default()
             },
             judge: None,
             features: Default::default(),
@@ -738,6 +739,7 @@ impl LlmSource for ResearchModel {
                 model: "scripted".into(),
                 effort: Some("low".into()),
                 max_tokens: 1000,
+                ..Default::default()
             },
             judge: None,
             features: Default::default(),

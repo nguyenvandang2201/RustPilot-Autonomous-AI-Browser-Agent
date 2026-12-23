@@ -5,7 +5,8 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 /// What the user wants the task to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ControlState {
     Run,
     Pause,
@@ -122,6 +123,12 @@ impl TaskControl {
             }
         });
         child
+    }
+
+    /// Every change of the state from now on (to mirror it elsewhere).
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<ControlState> {
+        self.state.subscribe()
     }
 
     /// Resolves once the task is cancelled.
