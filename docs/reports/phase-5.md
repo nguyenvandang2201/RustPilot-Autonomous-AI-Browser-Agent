@@ -36,7 +36,7 @@ Kiểm tra trên máy phát triển (WSL Ubuntu 24.04, Chrome for Testing):
 - 300 test thường đều qua (thêm 61 so với Phase 4);
 - 56 test cần Chrome đều qua (thêm 10);
 - `cargo deny` sạch;
-- `cargo audit` chỉ còn cảnh báo đã được cho phép từ trước.
+- `cargo audit --deny warnings` sạch, sau khi thêm RUSTSEC-2025-0057 (`fxhash` không còn bảo trì) vào danh sách bỏ qua (mục 5).
 
 ## 2. Đã làm
 
@@ -178,6 +178,7 @@ Các test đo thời gian dùng ngưỡng lỏng gấp 3 trên CI. Đặt `RP_PE
    - synthesizer và reviewer là các lệnh gọi structured output của lead.
 6. **Trên server, task con chưa có live view, chưa cho takeover, và không huỷ riêng từng task con được** (huỷ task cha thì dừng cả cây). Chi phí của task cha chỉ tính phần của lead. Tổng của cả cây nằm trong event `TaskFinished` và báo cáo JSON.
 7. **`.config/nextest.toml`** (cấu hình chung của repo) được thêm vào để các test Chrome nặng chạy lần lượt.
+8. **`.cargo/audit.toml` bỏ qua RUSTSEC-2025-0057.** `fxhash` không còn được bảo trì nhưng không có lỗ hổng, và chưa có bản sửa. Nó chỉ có khi bật feature tuỳ chọn `fastembed` (fastembed → tokenizers → tk-encode → ptr_hash → fxhash); bản build mặc định không có nó. `cargo audit` quét toàn bộ Cargo.lock bất kể feature, nên cảnh báo vẫn hiện.
 
 ## 6. Đề xuất cho phase sau
 

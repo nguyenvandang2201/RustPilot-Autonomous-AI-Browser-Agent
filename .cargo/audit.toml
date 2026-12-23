@@ -5,4 +5,8 @@ ignore = [
     # `paste` is unmaintained, not vulnerable: a compile-time proc macro that Leptos (the web
     # UI) depends on, with no fixed release. Drop this once Leptos moves off it.
     "RUSTSEC-2024-0436",
+    # `fxhash` is unmaintained, not vulnerable, with no fixed release. It is only built with
+    # the optional `fastembed` feature (fastembed -> tokenizers -> tk-encode -> ptr_hash);
+    # the default build does not contain it. Drop this once tokenizers moves off it.
+    "RUSTSEC-2025-0057",
 ]
